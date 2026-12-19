@@ -19,7 +19,7 @@ use crate::{
     error::ServerError,
     http::{AppState, AuthenticatedSession, auth::StatusOkResponse},
     security::constant_time_eq,
-    storage::{HeartbeatDeviceInput, PatchDeviceInput, RegisterDeviceInput},
+    storage::{BindAliasInput, HeartbeatDeviceInput, PatchDeviceInput, RegisterDeviceInput},
 };
 
 /// 绑定或更新本机设备的请求载荷（`os` 与 `role` 在领域层统一解析以输出结构化 `400 invalid_input`）。
@@ -368,6 +368,82 @@ pub async fn force_set_alias(
     let record = state
         .store
         .force_set_device_alias(auth.user.id, endpoint_id.as_str().to_owned(), alias, now)
+        .await?;
+
+    Ok(Json(to_device_view(
+        record,
+        now,
+        state.config.heartbeat_ttl,
+    )))
+}
+
+/// `POST /api/v1/devices/{endpoint_id}/alias/bind` 免登录设置自定义 ID 请求载荷。
+#[derive(Debug, Deserialize)]
+pub struct BindAliasRequest {
+    pub alias: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub os: Option<String>,
+    /// 强制夺取时手输的服务器验证码；不带则普通绑定（占用时 409）。
+    #[serde(default)]
+    pub force_access_key: Option<String>,
+}
+
+/// `POST /api/v1/devices/{endpoint_id}/alias/bind`：免账号登录设置自定义 ID。
+///
+/// 安全底线与强制更改一致：服务端未配置 `--access-key` 时未启用（403）；
+/// 已配置时请求先经 `X-Access-Key` 中间件鉴权，访问密钥即凭证。
+/// endpoint 不存在则创建无主设备行；已绑账号的设备允许改 alias 但不改变归属。
+/// 带 `force_access_key` 且与服务端访问密钥一致时强制夺取被占用的 ID，
+/// 验证码错误 403；不带时占用返回 409。
+pub async fn bind_alias(
+    State(state): State<AppState>,
+    Path(raw_endpoint_id): Path<String>,
+    Json(payload): Json<BindAliasRequest>,
+) -> Result<Json<DeviceView>, ServerError> {
+    let endpoint_id = EndpointIdStr::parse(&raw_endpoint_id)?;
+    let alias = normalize_device_alias(&payload.alias)?;
+    let name = payload
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_device_name)
+        .transpose()?;
+    let os = payload
+        .os
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(DeviceOs::parse)
+        .transpose()?;
+    let Some(expected) = state.config.access_key.as_deref() else {
+        return Err(ServerError::Forbidden(
+            "服务端未配置访问密钥，未启用免登录设置ID".to_owned(),
+        ));
+    };
+    let force = match payload.force_access_key.as_deref() {
+        None => false,
+        Some(code) => {
+            if !constant_time_eq(code.trim().as_bytes(), expected.as_bytes()) {
+                return Err(ServerError::Forbidden("服务器验证码错误".to_owned()));
+            }
+            true
+        }
+    };
+
+    let now = Utc::now();
+    let record = state
+        .store
+        .bind_device_alias(BindAliasInput {
+            endpoint_id: endpoint_id.as_str().to_owned(),
+            alias,
+            name,
+            os,
+            force,
+            now,
+        })
         .await?;
 
     Ok(Json(to_device_view(

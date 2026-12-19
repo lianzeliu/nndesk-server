@@ -46,6 +46,19 @@ pub struct HeartbeatDeviceInput {
     pub now: DateTime<Utc>,
 }
 
+/// 免登录绑定自定义 ID 的输入参数（访问密钥已由 HTTP 层校验）。
+#[derive(Clone, Debug)]
+pub struct BindAliasInput {
+    pub endpoint_id: String,
+    /// 已规范化为小写的自定义 ID。
+    pub alias: String,
+    pub name: Option<String>,
+    pub os: Option<DeviceOs>,
+    /// 强制夺取：事务内先清除其他设备上的同名 alias。
+    pub force: bool,
+    pub now: DateTime<Utc>,
+}
+
 /// 设备局部修改参数（仅修改显式传入的字段，未传入保持原值）。
 #[derive(Clone, Debug, Default)]
 pub struct PatchDeviceInput {
@@ -356,6 +369,118 @@ impl SqliteStore {
         .await
     }
 
+    /// 免登录把自定义 ID 绑定到指定 endpoint：endpoint 不存在则创建无主设备行
+    /// （`user_id` 为 NULL）；已存在（含已绑账号）则更新其 alias 与可选 name/os，
+    /// 不改变账号归属。alias 被其他设备占用时非强制返回 `Conflict`，
+    /// 强制时事务内先清除占用方的 alias 再绑定（与强制更改同一语义）。
+    /// 调用方（HTTP 层）须已校验服务端配置了访问密钥且请求通过鉴权。
+    pub async fn bind_device_alias(
+        &self,
+        input: BindAliasInput,
+    ) -> Result<DeviceRecord, ServerError> {
+        let now_str = input.now.to_rfc3339();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
+            // 目标行：同一 endpoint 可能同时有账号行与无主行，优先账号行（归属更明确），
+            // 其次最近活跃的一行。
+            let target_rowid: Option<i64> = tx
+                .query_row(
+                    "SELECT rowid FROM devices
+                     WHERE endpoint_id = ?1
+                     ORDER BY (user_id IS NULL) ASC, last_seen_at DESC
+                     LIMIT 1",
+                    params![input.endpoint_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            // alias 占用检查：占用方不是目标行即冲突（强制时先清除）。
+            let occupied: i64 = tx
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM devices
+                        WHERE lower(alias) = lower(?1)
+                          AND (?2 IS NULL OR rowid != ?2)
+                     )",
+                    params![input.alias, target_rowid],
+                    |row| row.get(0),
+                )
+                .map_err(map_sqlite_err)?;
+            if occupied != 0 {
+                if !input.force {
+                    return Err(ServerError::Conflict(format!(
+                        "自定义 ID `{}` 已被其他设备占用",
+                        input.alias
+                    )));
+                }
+                tx.execute(
+                    "UPDATE devices
+                     SET alias = NULL, updated_at = ?1
+                     WHERE lower(alias) = lower(?2)
+                       AND (?3 IS NULL OR rowid != ?3)",
+                    params![now_str, input.alias, target_rowid],
+                )
+                .map_err(map_sqlite_err)?;
+            }
+            let rowid = match target_rowid {
+                Some(rowid) => {
+                    tx.execute(
+                        "UPDATE devices
+                         SET alias = ?1,
+                             name = COALESCE(?2, name),
+                             os = COALESCE(?3, os),
+                             updated_at = ?4
+                         WHERE rowid = ?5",
+                        params![
+                            input.alias,
+                            input.name,
+                            input.os.map(|os| os.as_str().to_owned()),
+                            now_str,
+                            rowid
+                        ],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    rowid
+                }
+                None => {
+                    let os = input.os.unwrap_or(DeviceOs::Windows);
+                    let role = resolve_device_role(os, None)?;
+                    tx.execute(
+                        "INSERT INTO devices (
+                            user_id, endpoint_id, name, alias, os, role, favorite,
+                            direct_addrs_json, last_seen_at, created_at, updated_at
+                         ) VALUES (NULL, ?1, ?2, ?3, ?4, ?5, 0, '[]', ?6, ?6, ?6)",
+                        params![
+                            input.endpoint_id,
+                            input.name.clone().unwrap_or_else(|| "未命名设备".to_owned()),
+                            input.alias,
+                            os.as_str(),
+                            role.as_str(),
+                            now_str,
+                        ],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    tx.last_insert_rowid()
+                }
+            };
+            let record = tx
+                .query_row(
+                    "SELECT user_id, endpoint_id, name, alias, os, role, favorite, wol_mac, wol_broadcast,
+                            relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
+                     FROM devices WHERE rowid = ?1",
+                    params![rowid],
+                    row_to_device,
+                )
+                .map_err(map_sqlite_err)?
+                .map_err(|err| err)?;
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(record)
+        })
+        .await
+    }
+
     /// 按自定义 ID（alias，不区分大小写）全局查找设备，供免登录解析接口使用；
     /// 未命中返回 `None`。调用方须已用 `normalize_device_alias` 规范化入参。
     pub async fn find_device_by_alias(
@@ -445,7 +570,8 @@ fn query_device_in_tx(
 
 /// 将 SQLite 行映射为 `DeviceRecord`。
 fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<DeviceRecord, ServerError>> {
-    let user_id: String = row.get(0)?;
+    // 无主设备（免登录绑定 alias 时创建）user_id 为 NULL，领域层以空串表示无归属。
+    let user_id: String = row.get::<_, Option<String>>(0)?.unwrap_or_default();
     let endpoint_id: String = row.get(1)?;
     let name: String = row.get(2)?;
     let alias: Option<String> = row.get(3)?;

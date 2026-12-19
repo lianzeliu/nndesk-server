@@ -406,3 +406,143 @@ async fn force_alias_disabled_without_access_key() -> Result<(), Box<dyn std::er
     server.shutdown().await?;
     Ok(())
 }
+
+/// 验证免登录设置自定义 ID：无账号直接绑定新 endpoint（建无主行）并可解析、
+/// 占用冲突 409、验证码错误 403、强制转移成功、已绑账号设备可改且归属不变。
+#[tokio::test]
+async fn bind_alias_without_login() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, Some("s3cret-key")).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+    let ep_new = "dddddddddddddddddddddddddddddddd";
+    let ep_other = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    // 1) 不登录、不带访问密钥头：中间件 403。
+    let no_key = client
+        .post(format!("{base}/api/v1/devices/{ep_new}/alias/bind"))
+        .json(&json!({ "alias": "office-pc", "name": "办公室", "os": "windows" }))
+        .send()
+        .await?;
+    assert_eq!(no_key.status(), StatusCode::FORBIDDEN);
+
+    // 2) 带访问密钥免登录绑定不存在的 endpoint：建无主行并可解析。
+    let bind = client
+        .post(format!("{base}/api/v1/devices/{ep_new}/alias/bind"))
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "Office-PC", "name": "办公室", "os": "windows" }))
+        .send()
+        .await?;
+    assert_eq!(bind.status(), StatusCode::OK);
+    let bound: Value = bind.json().await?;
+    assert_eq!(bound["alias"], "office-pc");
+    assert_eq!(bound["name"], "办公室");
+    let resolved: Value = client
+        .get(format!("{base}/api/v1/resolve/office-pc"))
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(resolved["endpoint_id"], ep_new);
+
+    // 3) 另一 endpoint 普通绑定同一 ID 必须 409。
+    let conflict = client
+        .post(format!("{base}/api/v1/devices/{ep_other}/alias/bind"))
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "office-pc" }))
+        .send()
+        .await?;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+    // 4) 强制验证码错误 403，且不转移。
+    let wrong = client
+        .post(format!("{base}/api/v1/devices/{ep_other}/alias/bind"))
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "office-pc", "force_access_key": "wrong" }))
+        .send()
+        .await?;
+    assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
+    let still: Value = client
+        .get(format!("{base}/api/v1/resolve/office-pc"))
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(still["endpoint_id"], ep_new);
+
+    // 5) 强制验证码正确：转移到 ep_other，原行 alias 被清除。
+    let forced = client
+        .post(format!("{base}/api/v1/devices/{ep_other}/alias/bind"))
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "office-pc", "force_access_key": "s3cret-key" }))
+        .send()
+        .await?;
+    assert_eq!(forced.status(), StatusCode::OK);
+    let moved: Value = client
+        .get(format!("{base}/api/v1/resolve/office-pc"))
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(moved["endpoint_id"], ep_other);
+
+    // 6) 已绑账号的设备免登录改 ID：允许，且仍在账号设备列表中（归属不变）。
+    let token = register_user(&client, &base, "owner_a", Some("s3cret-key")).await?;
+    let ep_owned = "ffffffffffffffffffffffffffffffff";
+    register_device(&client, &base, &token, ep_owned, Some("s3cret-key")).await?;
+    let rebind = client
+        .post(format!("{base}/api/v1/devices/{ep_owned}/alias/bind"))
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "home-pc" }))
+        .send()
+        .await?;
+    assert_eq!(rebind.status(), StatusCode::OK);
+    let list: Value = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?
+        .json()
+        .await?;
+    let owned = list["devices"]
+        .as_array()
+        .and_then(|ds| ds.iter().find(|d| d["endpoint_id"] == ep_owned))
+        .expect("账号设备列表应仍包含该设备");
+    assert_eq!(owned["alias"], "home-pc");
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// 验证服务端未配置访问密钥时免登录绑定未启用（403），与强制更改同一安全底线。
+#[tokio::test]
+async fn bind_alias_disabled_without_access_key() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, None).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+
+    let resp = client
+        .post(format!(
+            "{base}/api/v1/devices/dddddddddddddddddddddddddddddddd/alias/bind"
+        ))
+        .json(&json!({ "alias": "office-pc" }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let body: Value = resp.json().await?;
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("未启用免登录设置ID"),
+        "403 应说明未启用免登录设置ID：{body}"
+    );
+
+    server.shutdown().await?;
+    Ok(())
+}

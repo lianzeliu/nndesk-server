@@ -8,7 +8,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use crate::{error::ServerError, storage::map_sqlite_err};
 
 /// 当前服务端支持的最高 SQLite schema 版本号。
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 /// 原子执行数据库表结构迁移，并拒绝高于当前服务端版本的未来 schema 防止静默损坏。
 pub(super) fn run_migrations(conn: &mut Connection) -> Result<(), ServerError> {
@@ -124,6 +124,56 @@ pub(super) fn run_migrations(conn: &mut Connection) -> Result<(), ServerError> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             params![3_i64, applied_at],
+        )
+        .map_err(map_sqlite_err)?;
+    }
+
+    if current < 4 {
+        // v3 -> v4：放宽 devices.user_id 为可空，允许「无主设备」行存在——
+        // 免登录设置自定义 ID 时 endpoint 尚不存在则建无主行（user_id 为 NULL），
+        // 之后登录注册同一 endpoint 会另建账号名下行，alias 仍全局唯一。
+        // SQLite 无法直接改列约束，须重建表：复合主键改为 UNIQUE(user_id, endpoint_id)，
+        // 无主行另加部分唯一索引保证同一 endpoint 只有一条无主记录。
+        tx.execute_batch(
+            "ALTER TABLE devices RENAME TO devices_v3;
+             CREATE TABLE devices (
+                user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+                endpoint_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                alias TEXT,
+                os TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'host',
+                favorite INTEGER NOT NULL DEFAULT 0,
+                wol_mac TEXT,
+                wol_broadcast TEXT,
+                relay_url TEXT,
+                direct_addrs_json TEXT NOT NULL DEFAULT '[]',
+                last_seen_at TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE (user_id, endpoint_id)
+             );
+             INSERT INTO devices (
+                user_id, endpoint_id, name, alias, os, role, favorite, wol_mac, wol_broadcast,
+                relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
+             )
+             SELECT user_id, endpoint_id, name, alias, os, role, favorite, wol_mac, wol_broadcast,
+                    relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
+             FROM devices_v3;
+             DROP TABLE devices_v3;
+             CREATE INDEX idx_devices_user_last_seen
+                ON devices(user_id, last_seen_at DESC);
+             CREATE UNIQUE INDEX idx_devices_alias_unique
+                ON devices(lower(alias)) WHERE alias IS NOT NULL;
+             CREATE UNIQUE INDEX idx_devices_ownerless_endpoint_unique
+                ON devices(endpoint_id) WHERE user_id IS NULL;",
+        )
+        .map_err(map_sqlite_err)?;
+
+        let applied_at = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![4_i64, applied_at],
         )
         .map_err(map_sqlite_err)?;
     }

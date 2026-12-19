@@ -8,7 +8,9 @@
 mod devices;
 mod migrations;
 
-pub use devices::{HeartbeatDeviceInput, PatchDeviceInput, RegisterDeviceInput, UserDeviceCounts};
+pub use devices::{
+    BindAliasInput, HeartbeatDeviceInput, PatchDeviceInput, RegisterDeviceInput, UserDeviceCounts,
+};
 
 use std::{
     fs,

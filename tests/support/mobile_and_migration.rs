@@ -115,7 +115,7 @@ async fn sqlite_v1_to_v2_migration_preserves_legacy_devices_and_is_idempotent()
             conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                 r.get(0)
             })?;
-        assert_eq!(max_ver, 3, "迁移后 schema_migrations 最高版本必须升至 3");
+        assert_eq!(max_ver, 4, "迁移后 schema_migrations 最高版本必须升至 4");
     }
 
     // 3) 启动真实 HTTP 服务并使用旧会话 Token 验证存量设备零丢失且默认具有 role = "host"。

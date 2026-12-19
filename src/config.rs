@@ -164,6 +164,11 @@ pub struct CliArgs {
     #[arg(long, env = "NNDESK_SERVER_INVITE_CODE", hide_env_values = true)]
     pub invite_code: Option<String>,
 
+    /// 服务端访问密钥：配置后除健康检查外全部 `/api/v1/*` 接口须带 `X-Access-Key` 请求头，
+    /// 内置中继也仅接受携带该密钥（auth_token）的客户端；留空不启用（向后兼容）。
+    #[arg(long, env = "NNDESK_SERVER_ACCESS_KEY", hide_env_values = true)]
+    pub access_key: Option<String>,
+
     /// 设备在线判定心跳超时（秒，默认 90）。
     #[arg(long, env = "NNDESK_SERVER_HEARTBEAT_TTL_SECS")]
     pub heartbeat_ttl_secs: Option<u64>,
@@ -227,6 +232,7 @@ pub struct FileConfig {
     pub relay_tls_key: Option<PathBuf>,
     pub registration_mode: Option<RegistrationMode>,
     pub invite_code: Option<String>,
+    pub access_key: Option<String>,
     pub heartbeat_ttl_secs: Option<u64>,
     pub session_ttl_secs: Option<u64>,
     pub trusted_proxies: Option<Vec<IpCidr>>,
@@ -256,6 +262,8 @@ pub struct ServerConfig {
     pub relay_tls_key: Option<PathBuf>,
     pub registration_mode: RegistrationMode,
     pub invite_code: Option<String>,
+    /// 访问密钥（`None` = 不启用鉴权，保持旧版开放行为）。
+    pub access_key: Option<String>,
     pub heartbeat_ttl: Duration,
     pub session_ttl: Duration,
     pub trusted_proxies: Vec<IpCidr>,
@@ -286,6 +294,7 @@ impl Default for ServerConfig {
             relay_tls_key: None,
             registration_mode: RegistrationMode::Open,
             invite_code: None,
+            access_key: None,
             heartbeat_ttl: Duration::from_secs(DEFAULT_HEARTBEAT_TTL_SECS),
             session_ttl: Duration::from_secs(DEFAULT_SESSION_TTL_SECS),
             trusted_proxies: Vec::new(),
@@ -372,6 +381,11 @@ impl ServerConfig {
             .or(file_cfg.invite_code)
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
+        let access_key = cli
+            .access_key
+            .or(file_cfg.access_key)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
         let heartbeat_ttl_secs = cli
             .heartbeat_ttl_secs
             .or(file_cfg.heartbeat_ttl_secs)
@@ -422,6 +436,7 @@ impl ServerConfig {
             relay_tls_key,
             registration_mode,
             invite_code,
+            access_key,
             heartbeat_ttl: Duration::from_secs(heartbeat_ttl_secs),
             session_ttl: Duration::from_secs(session_ttl_secs),
             trusted_proxies,

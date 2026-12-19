@@ -357,6 +357,7 @@ cors_allow_origins = ["https://web.nndesk.example/"]
         relay_tls_key: None,
         registration_mode: None,
         invite_code: None,
+        access_key: None,
         heartbeat_ttl_secs: None,
         session_ttl_secs: None,
         trusted_proxies: Vec::new(),

@@ -2,6 +2,7 @@
 //!
 //! @author kongweiguang
 
+pub mod access_key;
 pub mod auth;
 pub mod client_ip;
 pub mod cors;
@@ -377,6 +378,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/devices/register", post(devices::register_device))
         .route("/api/v1/devices/heartbeat", post(devices::heartbeat_device))
         .route("/api/v1/devices", get(devices::list_devices))
+        .route("/api/v1/resolve/{alias}", get(devices::resolve_alias))
         .route(
             "/api/v1/devices/{endpoint_id}",
             patch(devices::patch_device).delete(devices::delete_device),
@@ -395,6 +397,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/relay/{*rest}", any(relay_proxy::proxy_relay_request))
         .route("/ping", get(relay_proxy::proxy_relay_request))
         .route("/generate_204", get(relay_proxy::proxy_relay_request))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            access_key::access_key_middleware,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             cors::cors_middleware,

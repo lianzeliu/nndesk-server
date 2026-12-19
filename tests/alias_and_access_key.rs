@@ -1,0 +1,268 @@
+//! 自定义 ID（alias）全局唯一解析与服务端访问密钥（access-key）鉴权集成测试。
+//!
+//! @author kongweiguang
+
+use std::{net::SocketAddr, time::Duration};
+
+use nndesk_server::{
+    RunningServer,
+    config::{RegistrationMode, ServerConfig},
+    security::PasswordHashParams,
+};
+use reqwest::{Client, StatusCode};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+/// 辅助函数：初始化 rustls `ring` 加密后端并构造禁用系统代理的本地测试 HTTP 客户端。
+fn test_http_client() -> Result<Client, reqwest::Error> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    Client::builder().no_proxy().build()
+}
+
+/// 辅助函数：构造隔离临时目录的本地服务端配置（禁用内置中继，仅测 HTTP 层）。
+fn test_server_config(data_dir: &TempDir, access_key: Option<&str>) -> ServerConfig {
+    ServerConfig {
+        bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+        data_dir: data_dir.path().to_path_buf(),
+        relay_bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+        public_relay_url: Some("https://relay.selfhosted.example".to_owned()),
+        disable_embedded_relay: true,
+        relay_quic_bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+        disable_relay_quic: true,
+        relay_tls_cert: None,
+        relay_tls_key: None,
+        registration_mode: RegistrationMode::Open,
+        invite_code: None,
+        access_key: access_key.map(str::to_owned),
+        heartbeat_ttl: Duration::from_secs(90),
+        session_ttl: Duration::from_secs(3600),
+        ..ServerConfig::default()
+    }
+}
+
+/// 辅助函数：以最小合法 Argon2id 参数启动隔离测试服务。
+async fn start_test_server(
+    data_dir: &TempDir,
+    access_key: Option<&str>,
+) -> Result<RunningServer, Box<dyn std::error::Error>> {
+    let config = test_server_config(data_dir, access_key);
+    let fast_params = PasswordHashParams {
+        memory_kib: 1024,
+        iterations: 1,
+        parallelism: 1,
+    };
+    Ok(RunningServer::start_with_password_params(config, fast_params).await?)
+}
+
+/// 辅助函数：注册账号并返回 Bearer Token（可携带访问密钥头）。
+async fn register_user(
+    client: &Client,
+    base: &str,
+    username: &str,
+    access_key: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut req = client
+        .post(format!("{base}/api/v1/auth/register"))
+        .json(&json!({ "username": username, "password": "StrongPassword!123" }));
+    if let Some(key) = access_key {
+        req = req.header("X-Access-Key", key);
+    }
+    let resp = req.send().await?;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let body: Value = resp.json().await?;
+    Ok(body["token"]
+        .as_str()
+        .ok_or("注册响应缺少 token")?
+        .to_owned())
+}
+
+/// 辅助函数：为账号登记一台设备。
+async fn register_device(
+    client: &Client,
+    base: &str,
+    token: &str,
+    endpoint_id: &str,
+    access_key: Option<&str>,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let mut req = client
+        .post(format!("{base}/api/v1/devices/register"))
+        .bearer_auth(token)
+        .json(&json!({
+            "endpoint_id": endpoint_id,
+            "name": "测试主机",
+            "os": "windows",
+            "relay_url": "https://relay.selfhosted.example",
+            "direct_addrs": ["192.168.1.10:12345"]
+        }));
+    if let Some(key) = access_key {
+        req = req.header("X-Access-Key", key);
+    }
+    let resp = req.send().await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    Ok(resp.json().await?)
+}
+
+/// 验证自定义 ID 设置、免登录解析、大小写不敏感、全局唯一冲突、非法格式与清除。
+#[tokio::test]
+async fn alias_set_resolve_conflict_and_clear() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, None).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+
+    let token_a = register_user(&client, &base, "owner_a", None).await?;
+    let token_b = register_user(&client, &base, "owner_b", None).await?;
+    let ep_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let ep_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let dev_a = register_device(&client, &base, &token_a, ep_a, None).await?;
+    assert_eq!(dev_a["alias"], Value::Null);
+    register_device(&client, &base, &token_b, ep_b, None).await?;
+
+    // 1) 设置自定义 ID（混合大小写输入，规范化为小写存储）。
+    let patch_resp = client
+        .patch(format!("{base}/api/v1/devices/{ep_a}"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "alias": "My-PC_1" }))
+        .send()
+        .await?;
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+    let patched: Value = patch_resp.json().await?;
+    assert_eq!(patched["alias"], "my-pc_1");
+
+    // 2) 免登录解析（大小写不敏感），且不泄露 direct_addrs。
+    let resolve_resp = client
+        .get(format!("{base}/api/v1/resolve/MY-pc_1"))
+        .send()
+        .await?;
+    assert_eq!(resolve_resp.status(), StatusCode::OK);
+    let resolved: Value = resolve_resp.json().await?;
+    assert_eq!(resolved["endpoint_id"], ep_a);
+    assert_eq!(resolved["alias"], "my-pc_1");
+    assert_eq!(resolved["name"], "测试主机");
+    assert_eq!(resolved["os"], "windows");
+    assert_eq!(resolved["online"], true);
+    assert_eq!(resolved["relay_url"], "https://relay.selfhosted.example");
+    assert!(resolved.get("direct_addrs").is_none());
+
+    // 3) 另一账号设备抢同一 alias（大小写变体）必须 409。
+    let conflict_resp = client
+        .patch(format!("{base}/api/v1/devices/{ep_b}"))
+        .bearer_auth(&token_b)
+        .json(&json!({ "alias": "MY-PC_1" }))
+        .send()
+        .await?;
+    assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+
+    // 4) 非法 alias：首位为 0、含非法字符、超长，一律 400。
+    for bad in ["0abc", "a b", "a.b", "aaaaaaaaaaaaaaaaaaaaa"] {
+        let resp = client
+            .patch(format!("{base}/api/v1/devices/{ep_a}"))
+            .bearer_auth(&token_a)
+            .json(&json!({ "alias": bad }))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "alias={bad}");
+    }
+
+    // 5) 1 位 alias 合法（首位非 0）。
+    let one_char = client
+        .patch(format!("{base}/api/v1/devices/{ep_b}"))
+        .bearer_auth(&token_b)
+        .json(&json!({ "alias": "7" }))
+        .send()
+        .await?;
+    assert_eq!(one_char.status(), StatusCode::OK);
+
+    // 6) 不存在的 alias 解析返回 404；格式非法返回 400。
+    let missing = client
+        .get(format!("{base}/api/v1/resolve/no-such-id"))
+        .send()
+        .await?;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let invalid = client
+        .get(format!("{base}/api/v1/resolve/0bad"))
+        .send()
+        .await?;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+    // 7) 显式 null 清除 alias 后解析 404，设备视图 alias 回到 null。
+    let clear_resp = client
+        .patch(format!("{base}/api/v1/devices/{ep_a}"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "alias": null }))
+        .send()
+        .await?;
+    assert_eq!(clear_resp.status(), StatusCode::OK);
+    let cleared: Value = clear_resp.json().await?;
+    assert_eq!(cleared["alias"], Value::Null);
+    let after_clear = client
+        .get(format!("{base}/api/v1/resolve/my-pc_1"))
+        .send()
+        .await?;
+    assert_eq!(after_clear.status(), StatusCode::NOT_FOUND);
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// 验证访问密钥启用后：health 放行、其余 `/api/v1/*` 无/错密钥 403、对密钥放行，
+/// 且同源 `/relay` 网关不被 HTTP 层误拦。
+#[tokio::test]
+async fn access_key_gates_api_but_not_health_or_relay() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, Some("s3cret-key")).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+
+    // 1) 健康检查无密钥放行。
+    let health = client.get(format!("{base}/api/v1/health")).send().await?;
+    assert_eq!(health.status(), StatusCode::OK);
+
+    // 2) 无密钥 / 错密钥调用注册接口一律 403。
+    for key in [None, Some("wrong-key")] {
+        let mut req = client
+            .post(format!("{base}/api/v1/auth/register"))
+            .json(&json!({ "username": "owner_a", "password": "StrongPassword!123" }));
+        if let Some(key) = key {
+            req = req.header("X-Access-Key", key);
+        }
+        let resp = req.send().await?;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    // 3) 带对密钥可正常注册、登记设备、设 alias。
+    let token = register_user(&client, &base, "owner_a", Some("s3cret-key")).await?;
+    let ep = "cccccccccccccccccccccccccccccccc";
+    register_device(&client, &base, &token, ep, Some("s3cret-key")).await?;
+    let patch_resp = client
+        .patch(format!("{base}/api/v1/devices/{ep}"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "home-pc" }))
+        .send()
+        .await?;
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+
+    // 4) 解析接口免登录但仍须带访问密钥。
+    let no_key = client
+        .get(format!("{base}/api/v1/resolve/home-pc"))
+        .send()
+        .await?;
+    assert_eq!(no_key.status(), StatusCode::FORBIDDEN);
+    let with_key = client
+        .get(format!("{base}/api/v1/resolve/home-pc"))
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?;
+    assert_eq!(with_key.status(), StatusCode::OK);
+    let resolved: Value = with_key.json().await?;
+    assert_eq!(resolved["endpoint_id"], ep);
+
+    // 5) 同源 /relay 网关不被访问密钥中间件拦截（内置中继已禁用时上游不可达，
+    //    返回 502/503 等网关错误均可，但绝不能是访问密钥的 403）。
+    let relay_resp = client.get(format!("{base}/relay")).send().await?;
+    assert_ne!(relay_resp.status(), StatusCode::FORBIDDEN);
+
+    server.shutdown().await?;
+    Ok(())
+}

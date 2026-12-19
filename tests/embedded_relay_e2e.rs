@@ -180,6 +180,7 @@ heartbeat_ttl_secs = 45
         relay_tls_key: None,
         registration_mode: None,
         invite_code: Some("FROM-CLI".to_owned()),
+        access_key: None,
         heartbeat_ttl_secs: None,
         session_ttl_secs: None,
         trusted_proxies: Vec::new(),

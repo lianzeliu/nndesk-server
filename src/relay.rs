@@ -15,7 +15,8 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use iroh_relay::server::{
-    QuicConfig as IrohQuicConfig, RelayConfig as IrohRelayConfig, Server as IrohRelayServer,
+    Access, AccessControl, ClientRequest, QuicConfig as IrohQuicConfig,
+    RelayConfig as IrohRelayConfig, Server as IrohRelayServer,
     ServerConfig as IrohRelayServerConfig,
 };
 use tracing::{info, warn};
@@ -24,6 +25,7 @@ use crate::{
     config::{ServerConfig, validate_relay_url_str},
     error::ServerError,
     relay_tls::{QadCertRotator, QadHealthCert, load_or_generate_qad_tls},
+    security::constant_time_eq,
 };
 
 const RELAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -71,7 +73,15 @@ impl EmbeddedRelay {
             });
         }
 
-        let relay_cfg = IrohRelayConfig::new(config.relay_bind);
+        let mut relay_cfg = IrohRelayConfig::new(config.relay_bind);
+        if let Some(access_key) = config.access_key.as_deref() {
+            // 配置访问密钥后，中继仅接受 auth_token 与密钥一致的客户端，
+            // 防止陌生人白嫖自建中继带宽或借中继探测在线设备。
+            relay_cfg.access = Arc::new(AccessKeyControl {
+                access_key: access_key.to_owned(),
+            });
+            info!("内置 Iroh Relay 已启用访问密钥鉴权（auth_token）");
+        }
         let mut server_cfg = IrohRelayServerConfig::default();
         server_cfg.relay = Some(relay_cfg);
 
@@ -230,5 +240,25 @@ fn normalize_local_connect_addr(addr: SocketAddr) -> SocketAddr {
             SocketAddr::from((Ipv6Addr::LOCALHOST, addr.port()))
         }
         _ => addr,
+    }
+}
+
+/// 基于服务端访问密钥的中继接入控制：仅放行 `auth_token` 与密钥一致的客户端。
+#[derive(Debug)]
+struct AccessKeyControl {
+    access_key: String,
+}
+
+impl AccessControl for AccessKeyControl {
+    async fn on_connect(&self, request: &ClientRequest) -> Access {
+        let provided = request.auth_token().unwrap_or_default();
+        if !provided.is_empty() && constant_time_eq(provided.as_bytes(), self.access_key.as_bytes())
+        {
+            Access::Allow
+        } else {
+            Access::Deny {
+                reason: Some("missing or invalid access key".to_owned()),
+            }
+        }
     }
 }

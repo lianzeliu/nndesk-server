@@ -25,7 +25,7 @@ use axum::{
 use crate::http::AppState;
 
 const ALLOWED_METHODS: &str = "GET, POST, PATCH, DELETE, OPTIONS";
-const ALLOWED_HEADERS: &str = "Authorization, Content-Type";
+const ALLOWED_HEADERS: &str = "Authorization, Content-Type, X-Access-Key";
 const EXPOSED_HEADERS: &str = "Retry-After";
 const PREFLIGHT_MAX_AGE: &str = "600";
 

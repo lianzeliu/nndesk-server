@@ -50,6 +50,8 @@ pub struct HeartbeatDeviceInput {
 #[derive(Clone, Debug, Default)]
 pub struct PatchDeviceInput {
     pub name: Option<String>,
+    /// 自定义 ID 三态：`None` 不改、`Some(None)` 清除、`Some(Some(alias))` 设置（须已规范化为小写）。
+    pub alias: Option<Option<String>>,
     pub favorite: Option<bool>,
     pub wol_mac: Option<Option<String>>,
     pub wol_broadcast: Option<Option<String>>,
@@ -188,7 +190,7 @@ impl SqliteStore {
         self.with_conn(move |conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT user_id, endpoint_id, name, os, role, favorite, wol_mac, wol_broadcast,
+                    "SELECT user_id, endpoint_id, name, alias, os, role, favorite, wol_mac, wol_broadcast,
                             relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
                      FROM devices
                      WHERE user_id = ?1
@@ -230,6 +232,29 @@ impl SqliteStore {
             {
                 device.name = name;
             }
+            if let Some(alias) = patch.alias {
+                // alias 全局唯一（不区分大小写）：事务内先查重，命中其他设备直接 409，
+                // 唯一索引兜底并发竞态（见下方 ConstraintViolation 映射）。
+                if let Some(candidate) = &alias {
+                    let occupied: i64 = tx
+                        .query_row(
+                            "SELECT EXISTS(
+                                SELECT 1 FROM devices
+                                WHERE lower(alias) = lower(?1)
+                                  AND NOT (user_id = ?2 AND endpoint_id = ?3)
+                             )",
+                            params![candidate, user_id, endpoint_id],
+                            |row| row.get(0),
+                        )
+                        .map_err(map_sqlite_err)?;
+                    if occupied != 0 {
+                        return Err(ServerError::Conflict(format!(
+                            "自定义 ID `{candidate}` 已被其他设备占用"
+                        )));
+                    }
+                }
+                device.alias = alias;
+            }
             if let Some(favorite) = patch.favorite {
                 device.favorite = favorite;
             }
@@ -239,12 +264,14 @@ impl SqliteStore {
             if let Some(wol_broadcast) = patch.wol_broadcast {
                 device.wol_broadcast = wol_broadcast;
             }
-            tx.execute(
+            let update_res = tx.execute(
                 "UPDATE devices
-                 SET name = ?1, favorite = ?2, wol_mac = ?3, wol_broadcast = ?4, updated_at = ?5
-                 WHERE user_id = ?6 AND endpoint_id = ?7",
+                 SET name = ?1, alias = ?2, favorite = ?3, wol_mac = ?4, wol_broadcast = ?5,
+                     updated_at = ?6
+                 WHERE user_id = ?7 AND endpoint_id = ?8",
                 params![
                     device.name,
+                    device.alias,
                     i64::from(device.favorite),
                     device.wol_mac,
                     device.wol_broadcast,
@@ -252,12 +279,44 @@ impl SqliteStore {
                     user_id,
                     endpoint_id
                 ],
-            )
-            .map_err(map_sqlite_err)?;
+            );
+            match update_res {
+                Ok(_) => {}
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    return Err(ServerError::Conflict(
+                        "自定义 ID 已被其他设备占用".to_owned(),
+                    ));
+                }
+                Err(err) => return Err(map_sqlite_err(err)),
+            }
             let updated = query_device_in_tx(&tx, &user_id, &endpoint_id)?
                 .ok_or_else(|| ServerError::Storage("更新设备后回读失败".to_owned()))?;
             tx.commit().map_err(map_sqlite_err)?;
             Ok(updated)
+        })
+        .await
+    }
+
+    /// 按自定义 ID（alias，不区分大小写）全局查找设备，供免登录解析接口使用；
+    /// 未命中返回 `None`。调用方须已用 `normalize_device_alias` 规范化入参。
+    pub async fn find_device_by_alias(
+        &self,
+        alias: String,
+    ) -> Result<Option<DeviceRecord>, ServerError> {
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT user_id, endpoint_id, name, alias, os, role, favorite, wol_mac, wol_broadcast,
+                        relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
+                 FROM devices
+                 WHERE lower(alias) = lower(?1)",
+                params![alias],
+                row_to_device,
+            )
+            .optional()
+            .map_err(map_sqlite_err)?
+            .transpose()
         })
         .await
     }
@@ -315,7 +374,7 @@ fn query_device_in_tx(
     endpoint_id: &str,
 ) -> Result<Option<DeviceRecord>, ServerError> {
     tx.query_row(
-        "SELECT user_id, endpoint_id, name, os, role, favorite, wol_mac, wol_broadcast,
+        "SELECT user_id, endpoint_id, name, alias, os, role, favorite, wol_mac, wol_broadcast,
                 relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
          FROM devices
          WHERE user_id = ?1 AND endpoint_id = ?2",
@@ -332,16 +391,17 @@ fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<DeviceRecor
     let user_id: String = row.get(0)?;
     let endpoint_id: String = row.get(1)?;
     let name: String = row.get(2)?;
-    let os_raw: String = row.get(3)?;
-    let role_raw: String = row.get(4)?;
-    let favorite: i64 = row.get(5)?;
-    let wol_mac: Option<String> = row.get(6)?;
-    let wol_broadcast: Option<String> = row.get(7)?;
-    let relay_url: Option<String> = row.get(8)?;
-    let direct_addrs_json: String = row.get(9)?;
-    let last_seen_raw: String = row.get(10)?;
-    let created_raw: String = row.get(11)?;
-    let updated_raw: String = row.get(12)?;
+    let alias: Option<String> = row.get(3)?;
+    let os_raw: String = row.get(4)?;
+    let role_raw: String = row.get(5)?;
+    let favorite: i64 = row.get(6)?;
+    let wol_mac: Option<String> = row.get(7)?;
+    let wol_broadcast: Option<String> = row.get(8)?;
+    let relay_url: Option<String> = row.get(9)?;
+    let direct_addrs_json: String = row.get(10)?;
+    let last_seen_raw: String = row.get(11)?;
+    let created_raw: String = row.get(12)?;
+    let updated_raw: String = row.get(13)?;
 
     let parsed = (|| -> Result<DeviceRecord, ServerError> {
         let os = DeviceOs::parse(&os_raw)?;
@@ -352,6 +412,7 @@ fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<DeviceRecor
             user_id,
             endpoint_id,
             name,
+            alias,
             os,
             role,
             favorite: favorite != 0,

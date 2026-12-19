@@ -12,9 +12,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     domain::{
-        DeviceOs, DeviceRecord, DeviceRole, EndpointIdStr, normalize_device_name,
-        normalize_direct_addrs, normalize_mac_address, normalize_optional_relay_url,
-        normalize_wol_broadcast, resolve_device_role,
+        DeviceOs, DeviceRecord, DeviceRole, EndpointIdStr, normalize_device_alias,
+        normalize_device_name, normalize_direct_addrs, normalize_mac_address,
+        normalize_optional_relay_url, normalize_wol_broadcast, resolve_device_role,
     },
     error::ServerError,
     http::{AppState, AuthenticatedSession, auth::StatusOkResponse},
@@ -64,6 +64,9 @@ where
 pub struct PatchDeviceRequest {
     #[serde(default)]
     pub name: Option<String>,
+    /// 自定义 ID 三态：不传不改、显式 `null` 清除、字符串设置（全局唯一，不区分大小写）。
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub alias: Option<Option<String>>,
     #[serde(default)]
     pub favorite: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
@@ -77,6 +80,8 @@ pub struct PatchDeviceRequest {
 pub struct DeviceView {
     pub endpoint_id: String,
     pub name: String,
+    /// 全局唯一自定义 ID；未设置时为 `null`。
+    pub alias: Option<String>,
     pub os: DeviceOs,
     pub role: DeviceRole,
     pub favorite: bool,
@@ -110,6 +115,7 @@ fn to_device_view(
     DeviceView {
         endpoint_id: record.endpoint_id,
         name: record.name,
+        alias: record.alias,
         os: record.os,
         role: record.role,
         favorite: record.favorite,
@@ -280,6 +286,12 @@ pub async fn patch_device(
         .as_deref()
         .map(normalize_device_name)
         .transpose()?;
+    let alias = match payload.alias {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) if raw.trim().is_empty() => Some(None),
+        Some(Some(raw)) => Some(Some(normalize_device_alias(&raw)?)),
+    };
     let wol_mac = match payload.wol_mac {
         None => None,
         Some(None) => Some(None),
@@ -301,6 +313,7 @@ pub async fn patch_device(
             endpoint_id.as_str().to_owned(),
             PatchDeviceInput {
                 name,
+                alias,
                 favorite: payload.favorite,
                 wol_mac,
                 wol_broadcast,
@@ -328,4 +341,43 @@ pub async fn delete_device(
         .delete_device(auth.user.id, endpoint_id.as_str().to_owned())
         .await?;
     Ok(Json(StatusOkResponse { status: "ok" }))
+}
+
+/// `GET /api/v1/resolve/{alias}` 响应载荷：仅暴露连接所需的最小信息，
+/// 刻意不返回 `direct_addrs`，避免知道自定义 ID 即可拿到设备直连 IP。
+#[derive(Debug, Serialize)]
+pub struct ResolveAliasResponse {
+    pub endpoint_id: String,
+    pub name: String,
+    pub alias: String,
+    pub os: DeviceOs,
+    pub online: bool,
+    pub relay_url: Option<String>,
+}
+
+/// `GET /api/v1/resolve/{alias}`：按自定义 ID 解析目标设备（免账号登录；
+/// 若服务端配置了访问密钥，仍须通过 `X-Access-Key` 中间件校验）。
+/// alias 格式非法返回 400，未绑定任何设备返回 404。
+pub async fn resolve_alias(
+    State(state): State<AppState>,
+    Path(raw_alias): Path<String>,
+) -> Result<Json<ResolveAliasResponse>, ServerError> {
+    let alias = normalize_device_alias(&raw_alias)?;
+    let now = Utc::now();
+    let record = state
+        .store
+        .find_device_by_alias(alias.clone())
+        .await?
+        .ok_or_else(|| ServerError::NotFound(format!("自定义 ID `{alias}` 未绑定任何设备")))?;
+    // 回显库中实际存储的规范化 alias（与入参仅大小写可能不同）。
+    let stored_alias = record.alias.clone().unwrap_or(alias);
+    let online = record.is_online(now, state.config.heartbeat_ttl);
+    Ok(Json(ResolveAliasResponse {
+        endpoint_id: record.endpoint_id,
+        name: record.name,
+        alias: stored_alias,
+        os: record.os,
+        online,
+        relay_url: record.relay_url,
+    }))
 }

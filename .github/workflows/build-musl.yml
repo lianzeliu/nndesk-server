@@ -1,0 +1,73 @@
+# 手动触发：交叉编译 aarch64-unknown-linux-musl 静态二进制（OpenWrt 等 musl 系统直接运行）。
+# 官方 Linux 包为 glibc 版，在 OpenWrt 上会因缺动态链接器报 `not found`，故单独提供 musl 静态版。
+name: Build aarch64 musl
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  ZIG_VERSION: "0.15.2"
+
+jobs:
+  build-musl:
+    name: Build (aarch64-unknown-linux-musl)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add aarch64-unknown-linux-musl
+          rustc -Vv
+          cargo -V
+
+      - name: Install zig
+        shell: bash
+        run: |
+          curl -fsSL -o /tmp/zig.tar.xz \
+            "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          tar -xJf /tmp/zig.tar.xz -C /tmp
+          echo "/tmp/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          "/tmp/zig-x86_64-linux-${ZIG_VERSION}/zig" version
+
+      - name: Install cargo-zigbuild
+        shell: bash
+        run: cargo install cargo-zigbuild --locked
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-unknown-linux-musl
+
+      - name: Build static musl binary
+        shell: bash
+        run: |
+          cargo zigbuild --locked --release --target aarch64-unknown-linux-musl
+          file target/aarch64-unknown-linux-musl/release/nndesk-server
+
+      - name: Strip and package
+        shell: bash
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq binutils-aarch64-linux-gnu
+          mkdir -p dist
+          cp target/aarch64-unknown-linux-musl/release/nndesk-server dist/nndesk-server
+          aarch64-linux-gnu-strip dist/nndesk-server
+          chmod +x dist/nndesk-server
+          file dist/nndesk-server
+          tar -czf nndesk-server-aarch64-musl.tar.gz -C dist nndesk-server
+          sha256sum nndesk-server-aarch64-musl.tar.gz
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nndesk-server-aarch64-musl
+          path: nndesk-server-aarch64-musl.tar.gz
+          if-no-files-found: error

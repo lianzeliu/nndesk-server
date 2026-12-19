@@ -31,6 +31,10 @@ pub const MIN_PASSWORD_LEN: usize = 8;
 pub const MAX_PASSWORD_BYTES: usize = 128;
 /// 单台设备最多保存的直连候选地址条数，防止恶意超大 JSON 膨胀数据库。
 pub const MAX_DIRECT_ADDRS: usize = 32;
+/// 自定义 ID（alias）最小长度（1 位起）。
+pub const MIN_DEVICE_ALIAS_LEN: usize = 1;
+/// 自定义 ID（alias）最大长度。
+pub const MAX_DEVICE_ALIAS_LEN: usize = 20;
 
 /// 规范化后的唯一用户名值对象（3–32 字符，小写 ASCII 字母/数字/`_`/`-`/`.`）。
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -232,6 +236,36 @@ pub fn resolve_device_role(
     Ok(role)
 }
 
+/// 校验并规范化设备自定义 ID（alias）：1–20 位，仅允许 ASCII 字母、数字、`-` 与 `_`，
+/// 首位不能为 `0`；统一转为小写存储，使全局唯一约束与解析均不区分大小写。
+pub fn normalize_device_alias(raw: &str) -> Result<String, ServerError> {
+    let trimmed = raw.trim();
+    if trimmed.len() < MIN_DEVICE_ALIAS_LEN || trimmed.len() > MAX_DEVICE_ALIAS_LEN {
+        return Err(ServerError::invalid_input(
+            "alias",
+            format!(
+                "自定义 ID 长度必须在 {MIN_DEVICE_ALIAS_LEN} 到 {MAX_DEVICE_ALIAS_LEN} 个字符之间"
+            ),
+        ));
+    }
+    if trimmed.starts_with('0') {
+        return Err(ServerError::invalid_input(
+            "alias",
+            "自定义 ID 首位不能为 0",
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(ServerError::invalid_input(
+            "alias",
+            "自定义 ID 仅允许 ASCII 字母、数字、'-' 与 '_'",
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
 /// 校验并裁剪设备显示名称（1–64 字符）。
 pub fn normalize_device_name(raw: &str) -> Result<String, ServerError> {
     let trimmed = raw.trim();
@@ -334,6 +368,8 @@ pub struct DeviceRecord {
     pub user_id: String,
     pub endpoint_id: String,
     pub name: String,
+    /// 全局唯一自定义 ID（小写规范化存储）；未设置时为 `None`。
+    pub alias: Option<String>,
     pub os: DeviceOs,
     pub role: DeviceRole,
     pub favorite: bool,

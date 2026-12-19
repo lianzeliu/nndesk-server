@@ -8,7 +8,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use crate::{error::ServerError, storage::map_sqlite_err};
 
 /// 当前服务端支持的最高 SQLite schema 版本号。
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 /// 原子执行数据库表结构迁移，并拒绝高于当前服务端版本的未来 schema 防止静默损坏。
 pub(super) fn run_migrations(conn: &mut Connection) -> Result<(), ServerError> {
@@ -103,6 +103,27 @@ pub(super) fn run_migrations(conn: &mut Connection) -> Result<(), ServerError> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             params![2_i64, applied_at],
+        )
+        .map_err(map_sqlite_err)?;
+    }
+
+    if current < 3 {
+        // v2 -> v3 平滑升级：为 devices 补齐 alias（自定义 ID）列，并建全局唯一索引
+        // （不区分大小写、仅约束非空值），保证同一 alias 全服只能绑定一台设备。
+        if !table_has_column(&tx, "devices", "alias")? {
+            tx.execute_batch("ALTER TABLE devices ADD COLUMN alias TEXT;")
+                .map_err(map_sqlite_err)?;
+        }
+        tx.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_alias_unique
+                ON devices(lower(alias)) WHERE alias IS NOT NULL;",
+        )
+        .map_err(map_sqlite_err)?;
+
+        let applied_at = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![3_i64, applied_at],
         )
         .map_err(map_sqlite_err)?;
     }

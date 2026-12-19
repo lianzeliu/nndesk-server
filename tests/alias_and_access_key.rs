@@ -45,7 +45,17 @@ async fn start_test_server(
     data_dir: &TempDir,
     access_key: Option<&str>,
 ) -> Result<RunningServer, Box<dyn std::error::Error>> {
-    let config = test_server_config(data_dir, access_key);
+    start_test_server_with_ttl(data_dir, access_key, Duration::from_secs(90)).await
+}
+
+/// 辅助函数：同 `start_test_server`，但可指定在线判定 `heartbeat_ttl`。
+async fn start_test_server_with_ttl(
+    data_dir: &TempDir,
+    access_key: Option<&str>,
+    heartbeat_ttl: Duration,
+) -> Result<RunningServer, Box<dyn std::error::Error>> {
+    let mut config = test_server_config(data_dir, access_key);
+    config.heartbeat_ttl = heartbeat_ttl;
     let fast_params = PasswordHashParams {
         memory_kib: 1024,
         iterations: 1,
@@ -542,6 +552,225 @@ async fn bind_alias_disabled_without_access_key() -> Result<(), Box<dyn std::err
             .contains("未启用免登录设置ID"),
         "403 应说明未启用免登录设置ID：{body}"
     );
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// 验证免登录心跳：无主行离线后心跳恢复在线、无/错密钥 403、不存在 404 不创建，
+/// 已绑账号设备同样可免登录心跳。
+#[tokio::test]
+async fn anonymous_heartbeat_restores_online() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    // ttl 压到 1 秒：绑定后稍等即可观察离线→心跳→在线的完整翻转。
+    let server =
+        start_test_server_with_ttl(&dir, Some("s3cret-key"), Duration::from_secs(1)).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+    let ep = "dddddddddddddddddddddddddddddddd";
+
+    // 免登录绑定建无主行。
+    let bind = client
+        .post(format!("{base}/api/v1/devices/{ep}/alias/bind"))
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "office-pc", "name": "办公室", "os": "windows" }))
+        .send()
+        .await?;
+    assert_eq!(bind.status(), StatusCode::OK);
+
+    // 等 last_seen 过期，解析应显示离线。
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let offline: Value = client
+        .get(format!("{base}/api/v1/resolve/office-pc"))
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(offline["online"], false);
+
+    // 无密钥 / 错密钥心跳一律 403（中间件拦截）。
+    for key in [None, Some("wrong-key")] {
+        let mut req = client.post(format!("{base}/api/v1/devices/{ep}/heartbeat"));
+        if let Some(key) = key {
+            req = req.header("X-Access-Key", key);
+        }
+        let resp = req.send().await?;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    // 带密钥免登录心跳成功，返回视图 online=true，解析随之恢复在线。
+    let beat = client
+        .post(format!("{base}/api/v1/devices/{ep}/heartbeat"))
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?;
+    assert_eq!(beat.status(), StatusCode::OK);
+    let beat_body: Value = beat.json().await?;
+    assert_eq!(beat_body["endpoint_id"], ep);
+    assert_eq!(beat_body["online"], true);
+    let online: Value = client
+        .get(format!("{base}/api/v1/resolve/office-pc"))
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(online["online"], true);
+
+    // 不存在的 endpoint 心跳 404，且不创建设备行（再心跳仍 404）。
+    let missing_ep = "99999999999999999999999999999999";
+    for _ in 0..2 {
+        let resp = client
+            .post(format!("{base}/api/v1/devices/{missing_ep}/heartbeat"))
+            .header("X-Access-Key", "s3cret-key")
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    // 已绑账号的设备免登录心跳同样成功，账号列表里在线。
+    let token = register_user(&client, &base, "owner_a", Some("s3cret-key")).await?;
+    let ep_owned = "ffffffffffffffffffffffffffffffff";
+    register_device(&client, &base, &token, ep_owned, Some("s3cret-key")).await?;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let beat_owned = client
+        .post(format!("{base}/api/v1/devices/{ep_owned}/heartbeat"))
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?;
+    assert_eq!(beat_owned.status(), StatusCode::OK);
+    let list: Value = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?
+        .json()
+        .await?;
+    let owned = list["devices"]
+        .as_array()
+        .and_then(|ds| ds.iter().find(|d| d["endpoint_id"] == ep_owned))
+        .expect("账号设备列表应包含该设备");
+    assert_eq!(owned["online"], true);
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// 验证服务端未配置访问密钥时免登录心跳未启用（403），与免登录绑定同一安全底线。
+#[tokio::test]
+async fn anonymous_heartbeat_disabled_without_access_key() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, None).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+
+    let resp = client
+        .post(format!(
+            "{base}/api/v1/devices/dddddddddddddddddddddddddddddddd/heartbeat"
+        ))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let body: Value = resp.json().await?;
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("未启用免登录心跳"),
+        "403 应说明未启用免登录心跳：{body}"
+    );
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// 验证免登录 bind 设了 alias 的机器之后登录自己账号登记同一 endpoint 不出 bug：
+/// alias 不丢失、解析与在线判定正常、登录态 PATCH 改 alias 不冲突、
+/// 账号列表含该设备且 alias 正确、不产生重复行（旧 alias 不残留解析）。
+#[tokio::test]
+async fn bind_then_login_register_same_endpoint() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, Some("s3cret-key")).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+    let ep = "dddddddddddddddddddddddddddddddd";
+
+    // 1) 未登录先 bind alias（建无主行）。
+    let bind = client
+        .post(format!("{base}/api/v1/devices/{ep}/alias/bind"))
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "office-pc", "name": "办公室", "os": "windows" }))
+        .send()
+        .await?;
+    assert_eq!(bind.status(), StatusCode::OK);
+
+    // 2) 之后注册账号并登记同一 endpoint。
+    let token = register_user(&client, &base, "owner_a", Some("s3cret-key")).await?;
+    let registered = register_device(&client, &base, &token, ep, Some("s3cret-key")).await?;
+    assert_eq!(registered["alias"], "office-pc", "登记后 alias 不应丢失");
+
+    // 3) resolve 仍返回该 alias，指向同一 endpoint，在线判定正常。
+    let resolved: Value = client
+        .get(format!("{base}/api/v1/resolve/office-pc"))
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(resolved["endpoint_id"], ep);
+    assert_eq!(resolved["alias"], "office-pc");
+    assert_eq!(resolved["online"], true);
+
+    // 4) 账号设备列表含该设备且 alias 正确、只出现一次。
+    let list: Value = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?
+        .json()
+        .await?;
+    let matches: Vec<&Value> = list["devices"]
+        .as_array()
+        .map(|ds| ds.iter().filter(|d| d["endpoint_id"] == ep).collect())
+        .unwrap_or_default();
+    assert_eq!(matches.len(), 1, "账号列表不应出现重复行");
+    assert_eq!(matches[0]["alias"], "office-pc");
+    assert_eq!(matches[0]["online"], true);
+
+    // 5) 登录态 PATCH 改 alias 成功不冲突；旧 alias 不再解析（无残留无主行）。
+    let patch = client
+        .patch(format!("{base}/api/v1/devices/{ep}"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "office-pc-2" }))
+        .send()
+        .await?;
+    assert_eq!(patch.status(), StatusCode::OK);
+    let patched: Value = patch.json().await?;
+    assert_eq!(patched["alias"], "office-pc-2");
+    let old = client
+        .get(format!("{base}/api/v1/resolve/office-pc"))
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?;
+    assert_eq!(old.status(), StatusCode::NOT_FOUND, "旧 alias 不应残留解析");
+    let new_resolved: Value = client
+        .get(format!("{base}/api/v1/resolve/office-pc-2"))
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(new_resolved["endpoint_id"], ep);
+    assert_eq!(new_resolved["online"], true);
+
+    // 6) 再次登记同一 endpoint（模拟每次登录心跳登记）alias 保持不变。
+    let again = register_device(&client, &base, &token, ep, Some("s3cret-key")).await?;
+    assert_eq!(again["alias"], "office-pc-2");
 
     server.shutdown().await?;
     Ok(())

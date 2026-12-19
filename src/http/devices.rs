@@ -453,6 +453,36 @@ pub async fn bind_alias(
     )))
 }
 
+/// `POST /api/v1/devices/{endpoint_id}/heartbeat`：免账号登录续期在线心跳，
+/// 供未登录机器（免登录绑定 alias 的无主行或已绑账号行）保持解析在线状态。
+///
+/// 安全底线与免登录绑定一致：服务端未配置 `--access-key` 时未启用（403）；
+/// 已配置时请求先经 `X-Access-Key` 中间件鉴权。endpoint 无任何设备行返回
+/// 404 且不创建（须先绑定 alias 或登录注册）。无请求体，返回更新后的设备视图。
+pub async fn heartbeat_device_anonymous(
+    State(state): State<AppState>,
+    Path(raw_endpoint_id): Path<String>,
+) -> Result<Json<DeviceView>, ServerError> {
+    let endpoint_id = EndpointIdStr::parse(&raw_endpoint_id)?;
+    if state.config.access_key.is_none() {
+        return Err(ServerError::Forbidden(
+            "服务端未配置访问密钥，未启用免登录心跳".to_owned(),
+        ));
+    }
+
+    let now = Utc::now();
+    let record = state
+        .store
+        .heartbeat_device_anonymous(endpoint_id.as_str().to_owned(), now)
+        .await?;
+
+    Ok(Json(to_device_view(
+        record,
+        now,
+        state.config.heartbeat_ttl,
+    )))
+}
+
 /// `DELETE /api/v1/devices/{endpoint_id}`：仅允许解绑/删除当前账号名下设备，跨账号严格 404。
 pub async fn delete_device(
     State(state): State<AppState>,

@@ -391,6 +391,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/devices/{endpoint_id}/alias/bind",
             post(devices::bind_alias),
         )
+        .route(
+            "/api/v1/devices/{endpoint_id}/heartbeat",
+            post(devices::heartbeat_device_anonymous),
+        )
         .route("/web", get(web_static::redirect_web_root))
         .route(
             "/web/",

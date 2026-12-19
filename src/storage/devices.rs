@@ -91,6 +91,47 @@ impl SqliteStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
+            // 免登录 bind 先建的无主行（user_id 为 NULL）在登录登记同一 endpoint 时
+            // 必须合并进账号行，否则会出现账号行 alias 为空 + 无主行残留 alias 的
+            // 重复行：列表看不到 ID、PATCH 改 ID 与无主行冲突、旧 ID 残留解析。
+            // 账号行不存在时直接收养无主行（改归属，alias 原样保留）；
+            // 两行都存在（历史重复）时账号行 alias 为空则继承无主行 alias 后删无主行。
+            let account_row = query_device_in_tx(&tx, &input.user_id, &input.endpoint_id)?;
+            if account_row.is_none() {
+                tx.execute(
+                    "UPDATE devices SET user_id = ?1
+                     WHERE user_id IS NULL AND endpoint_id = ?2",
+                    params![input.user_id, input.endpoint_id],
+                )
+                .map_err(map_sqlite_err)?;
+            } else {
+                let orphan_alias: Option<Option<String>> = tx
+                    .query_row(
+                        "SELECT alias FROM devices
+                         WHERE user_id IS NULL AND endpoint_id = ?1",
+                        params![input.endpoint_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(map_sqlite_err)?;
+                if let Some(orphan_alias) = orphan_alias {
+                    tx.execute(
+                        "DELETE FROM devices WHERE user_id IS NULL AND endpoint_id = ?1",
+                        params![input.endpoint_id],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    if account_row.as_ref().is_some_and(|d| d.alias.is_none()) {
+                        if let Some(alias) = orphan_alias {
+                            tx.execute(
+                                "UPDATE devices SET alias = ?1
+                                 WHERE user_id = ?2 AND endpoint_id = ?3",
+                                params![alias, input.user_id, input.endpoint_id],
+                            )
+                            .map_err(map_sqlite_err)?;
+                        }
+                    }
+                }
+            }
             let effective_name = match query_device_in_tx(&tx, &input.user_id, &input.endpoint_id)?
             {
                 Some(existing)
@@ -465,6 +506,61 @@ impl SqliteStore {
                     tx.last_insert_rowid()
                 }
             };
+            let record = tx
+                .query_row(
+                    "SELECT user_id, endpoint_id, name, alias, os, role, favorite, wol_mac, wol_broadcast,
+                            relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
+                     FROM devices WHERE rowid = ?1",
+                    params![rowid],
+                    row_to_device,
+                )
+                .map_err(map_sqlite_err)?
+                .map_err(|err| err)?;
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(record)
+        })
+        .await
+    }
+
+    /// 免登录续期指定 endpoint 的在线心跳：该 endpoint 的全部设备行
+    /// （账号行与无主行）`last_seen_at` 一并刷新，避免 alias 挂在无主行、
+    /// 心跳只更新账号行时解析仍显示离线；返回时优先账号行。
+    /// 行不存在返回 `NotFound` 且不创建。调用方（HTTP 层）须已校验
+    /// 服务端配置了访问密钥且请求通过鉴权。
+    pub async fn heartbeat_device_anonymous(
+        &self,
+        endpoint_id: String,
+        now: DateTime<Utc>,
+    ) -> Result<DeviceRecord, ServerError> {
+        let now_str = now.to_rfc3339();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
+            // 目标行：优先账号行，其次最近活跃的一行（与免登录绑定同一排序）。
+            let target_rowid: Option<i64> = tx
+                .query_row(
+                    "SELECT rowid FROM devices
+                     WHERE endpoint_id = ?1
+                     ORDER BY (user_id IS NULL) ASC, last_seen_at DESC
+                     LIMIT 1",
+                    params![endpoint_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            let Some(rowid) = target_rowid else {
+                return Err(ServerError::NotFound(format!(
+                    "未找到设备 {endpoint_id}"
+                )));
+            };
+            tx.execute(
+                "UPDATE devices
+                 SET last_seen_at = ?1, updated_at = ?1
+                 WHERE endpoint_id = ?2",
+                params![now_str, endpoint_id],
+            )
+            .map_err(map_sqlite_err)?;
             let record = tx
                 .query_row(
                     "SELECT user_id, endpoint_id, name, alias, os, role, favorite, wol_mac, wol_broadcast,

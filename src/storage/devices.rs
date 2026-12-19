@@ -600,23 +600,56 @@ impl SqliteStore {
     }
 
     /// 删除当前账号下指定设备；跨账号或不存在严格返回 `NotFound`。
+    ///
+    /// 带自定义 ID（alias）的设备不真删，而是降级为无主行（`user_id` 置空，
+    /// 保留 alias/name/os/last_seen 等解析与连接所需字段）：客户端登出时会调本
+    /// 接口清理账号设备，若连 alias 绑定一起删，登出后自定义 ID 解析即报
+    /// 「不存在」、无法再凭 ID + 无人值守密码连接。无 alias 的设备直接真删。
     pub async fn delete_device(
         &self,
         user_id: String,
         endpoint_id: String,
     ) -> Result<(), ServerError> {
         self.with_conn(move |conn| {
-            let affected = conn
-                .execute(
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
+            let alias: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT alias FROM devices WHERE user_id = ?1 AND endpoint_id = ?2",
+                    params![user_id, endpoint_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            let Some(alias) = alias else {
+                return Err(ServerError::NotFound(format!(
+                    "未找到当前账号下的设备 {endpoint_id}"
+                )));
+            };
+            let has_alias = alias.as_deref().is_some_and(|a| !a.is_empty());
+            if has_alias {
+                // 同一 endpoint 若已有历史无主行（部分唯一索引只允许一条），
+                // 先删掉它再降级账号行，避免唯一索引冲突；alias 以账号行为准。
+                tx.execute(
+                    "DELETE FROM devices WHERE user_id IS NULL AND endpoint_id = ?1",
+                    params![endpoint_id],
+                )
+                .map_err(map_sqlite_err)?;
+                tx.execute(
+                    "UPDATE devices SET user_id = NULL, favorite = 0
+                     WHERE user_id = ?1 AND endpoint_id = ?2",
+                    params![user_id, endpoint_id],
+                )
+                .map_err(map_sqlite_err)?;
+            } else {
+                tx.execute(
                     "DELETE FROM devices WHERE user_id = ?1 AND endpoint_id = ?2",
                     params![user_id, endpoint_id],
                 )
                 .map_err(map_sqlite_err)?;
-            if affected == 0 {
-                return Err(ServerError::NotFound(format!(
-                    "未找到当前账号下的设备 {endpoint_id}"
-                )));
             }
+            tx.commit().map_err(map_sqlite_err)?;
             Ok(())
         })
         .await

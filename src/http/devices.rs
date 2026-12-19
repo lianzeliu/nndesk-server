@@ -484,6 +484,7 @@ pub async fn heartbeat_device_anonymous(
 }
 
 /// `DELETE /api/v1/devices/{endpoint_id}`：仅允许解绑/删除当前账号名下设备，跨账号严格 404。
+/// 带自定义 ID 的设备降级为无主行保留 alias（登出后 ID 仍可解析），无 alias 才真删。
 pub async fn delete_device(
     State(state): State<AppState>,
     auth: AuthenticatedSession,

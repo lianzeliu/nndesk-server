@@ -775,3 +775,90 @@ async fn bind_then_login_register_same_endpoint() -> Result<(), Box<dyn std::err
     server.shutdown().await?;
     Ok(())
 }
+
+/// 验证删除带 alias 的账号设备（模拟登出清理）后降级为无主行、ID 仍可解析；
+/// 无 alias 的设备删除后真删（resolve/重复删除均 404），且降级行不出现在账号列表。
+#[tokio::test]
+async fn delete_device_with_alias_keeps_resolvable_ownerless_row()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, Some("s3cret-key")).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+    let token = register_user(&client, &base, "logout_owner", Some("s3cret-key")).await?;
+
+    // 1) 带 alias 的设备：绑定后删除（登出清理），resolve 仍成功。
+    let ep = "cccccccccccccccccccccccccccccccc";
+    register_device(&client, &base, &token, ep, Some("s3cret-key")).await?;
+    let patch = client
+        .patch(format!("{base}/api/v1/devices/{ep}"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "jiali2" }))
+        .send()
+        .await?;
+    assert_eq!(patch.status(), StatusCode::OK);
+    let del = client
+        .delete(format!("{base}/api/v1/devices/{ep}"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?;
+    assert_eq!(del.status(), StatusCode::OK);
+    let resolved_resp = client
+        .get(format!("{base}/api/v1/resolve/jiali2"))
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?;
+    assert_eq!(
+        resolved_resp.status(),
+        StatusCode::OK,
+        "登出删除后自定义 ID 应仍可解析"
+    );
+    let resolved: Value = resolved_resp.json().await?;
+    assert_eq!(resolved["endpoint_id"], ep);
+    assert_eq!(resolved["name"], "测试主机");
+
+    // 降级后的无主行不再出现在账号设备列表，重复删除严格 404。
+    let list: Value = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?
+        .json()
+        .await?;
+    let devices = list["devices"].as_array().ok_or("设备列表格式错误")?;
+    assert!(
+        devices.iter().all(|d| d["endpoint_id"] != ep),
+        "降级无主行不应出现在账号列表"
+    );
+    let del_again = client
+        .delete(format!("{base}/api/v1/devices/{ep}"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?;
+    assert_eq!(del_again.status(), StatusCode::NOT_FOUND);
+
+    // 2) 无 alias 的设备：删除后真删，再删 404。
+    let ep_plain = "dddddddddddddddddddddddddddddddd";
+    register_device(&client, &base, &token, ep_plain, Some("s3cret-key")).await?;
+    let del_plain = client
+        .delete(format!("{base}/api/v1/devices/{ep_plain}"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?;
+    assert_eq!(del_plain.status(), StatusCode::OK);
+    let del_plain_again = client
+        .delete(format!("{base}/api/v1/devices/{ep_plain}"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?;
+    assert_eq!(del_plain_again.status(), StatusCode::NOT_FOUND);
+
+    server.shutdown().await?;
+    Ok(())
+}

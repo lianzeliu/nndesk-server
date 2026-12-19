@@ -18,6 +18,7 @@ use crate::{
     },
     error::ServerError,
     http::{AppState, AuthenticatedSession, auth::StatusOkResponse},
+    security::constant_time_eq,
     storage::{HeartbeatDeviceInput, PatchDeviceInput, RegisterDeviceInput},
 };
 
@@ -320,6 +321,53 @@ pub async fn patch_device(
             },
             now,
         )
+        .await?;
+
+    Ok(Json(to_device_view(
+        record,
+        now,
+        state.config.heartbeat_ttl,
+    )))
+}
+
+/// `POST /api/v1/devices/{endpoint_id}/alias/force` 强制更改自定义 ID 请求载荷。
+///
+/// `access_key` 是用户在客户端弹窗里手输的服务器验证码，可能与客户端已保存的
+/// `X-Access-Key` 头不同，故在请求体里单独携带并由服务端再次校验。
+#[derive(Debug, Deserialize)]
+pub struct ForceAliasRequest {
+    pub alias: String,
+    #[serde(default)]
+    pub access_key: String,
+}
+
+/// `POST /api/v1/devices/{endpoint_id}/alias/force`：自定义 ID 被占用时，
+/// 凭服务器验证码（服务端 `--access-key`）强制把该 ID 夺取到本账号名下设备。
+///
+/// 校验顺序：必须登录；服务端未配置访问密钥时未启用本功能（403）；
+/// 请求体验证码与配置不一致 403；endpoint 不在当前账号名下 404。
+/// 成功后原占用设备的 alias 被清除，返回更新后的本设备视图。
+pub async fn force_set_alias(
+    State(state): State<AppState>,
+    auth: AuthenticatedSession,
+    Path(raw_endpoint_id): Path<String>,
+    Json(payload): Json<ForceAliasRequest>,
+) -> Result<Json<DeviceView>, ServerError> {
+    let endpoint_id = EndpointIdStr::parse(&raw_endpoint_id)?;
+    let alias = normalize_device_alias(&payload.alias)?;
+    let Some(expected) = state.config.access_key.as_deref() else {
+        return Err(ServerError::Forbidden(
+            "服务端未配置访问密钥，未启用强制更改自定义 ID".to_owned(),
+        ));
+    };
+    if !constant_time_eq(payload.access_key.trim().as_bytes(), expected.as_bytes()) {
+        return Err(ServerError::Forbidden("服务器验证码错误".to_owned()));
+    }
+
+    let now = Utc::now();
+    let record = state
+        .store
+        .force_set_device_alias(auth.user.id, endpoint_id.as_str().to_owned(), alias, now)
         .await?;
 
     Ok(Json(to_device_view(

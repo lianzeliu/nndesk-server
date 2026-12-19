@@ -299,6 +299,63 @@ impl SqliteStore {
         .await
     }
 
+    /// 强制把自定义 ID 夺取到当前账号名下指定设备：事务内先清除其他设备
+    /// （含其他账号）上的同名 alias（不区分大小写），再设置到本设备。
+    ///
+    /// 调用方（HTTP 层）须已校验登录态与服务器验证码；本方法只负责归属核验
+    /// （endpoint 必须在当前账号名下，否则 `NotFound`）与原子夺取。
+    /// alias 须已用 `normalize_device_alias` 规范化为小写。
+    pub async fn force_set_device_alias(
+        &self,
+        user_id: String,
+        endpoint_id: String,
+        alias: String,
+        now: DateTime<Utc>,
+    ) -> Result<DeviceRecord, ServerError> {
+        let now_str = now.to_rfc3339();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
+            if query_device_in_tx(&tx, &user_id, &endpoint_id)?.is_none() {
+                return Err(ServerError::NotFound(format!(
+                    "未找到当前账号下的设备 {endpoint_id}"
+                )));
+            }
+            // 先清掉其他设备上的同名 alias，避免唯一索引冲突；被清设备 updated_at 同步刷新。
+            tx.execute(
+                "UPDATE devices
+                 SET alias = NULL, updated_at = ?1
+                 WHERE lower(alias) = lower(?2)
+                   AND NOT (user_id = ?3 AND endpoint_id = ?4)",
+                params![now_str, alias, user_id, endpoint_id],
+            )
+            .map_err(map_sqlite_err)?;
+            let update_res = tx.execute(
+                "UPDATE devices
+                 SET alias = ?1, updated_at = ?2
+                 WHERE user_id = ?3 AND endpoint_id = ?4",
+                params![alias, now_str, user_id, endpoint_id],
+            );
+            match update_res {
+                Ok(_) => {}
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    return Err(ServerError::Conflict(
+                        "自定义 ID 已被其他设备占用".to_owned(),
+                    ));
+                }
+                Err(err) => return Err(map_sqlite_err(err)),
+            }
+            let updated = query_device_in_tx(&tx, &user_id, &endpoint_id)?
+                .ok_or_else(|| ServerError::Storage("强制设置自定义 ID 后回读失败".to_owned()))?;
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(updated)
+        })
+        .await
+    }
+
     /// 按自定义 ID（alias，不区分大小写）全局查找设备，供免登录解析接口使用；
     /// 未命中返回 `None`。调用方须已用 `normalize_device_alias` 规范化入参。
     pub async fn find_device_by_alias(

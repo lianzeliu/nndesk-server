@@ -383,6 +383,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/devices/{endpoint_id}",
             patch(devices::patch_device).delete(devices::delete_device),
         )
+        .route(
+            "/api/v1/devices/{endpoint_id}/alias/force",
+            post(devices::force_set_alias),
+        )
         .route("/web", get(web_static::redirect_web_root))
         .route(
             "/web/",

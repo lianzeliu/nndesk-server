@@ -266,3 +266,143 @@ async fn access_key_gates_api_but_not_health_or_relay() -> Result<(), Box<dyn st
     server.shutdown().await?;
     Ok(())
 }
+
+/// 验证强制更改自定义 ID：占用时普通 PATCH 409、弹窗验证码错误 403、
+/// 验证码正确强制夺取成功且原设备 alias 被清除、跨账号 endpoint 404、未登录 401。
+#[tokio::test]
+async fn force_alias_steals_occupied_id_with_server_code() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, Some("s3cret-key")).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+    let key = Some("s3cret-key");
+
+    let token_a = register_user(&client, &base, "owner_a", key).await?;
+    let token_b = register_user(&client, &base, "owner_b", key).await?;
+    let ep_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let ep_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    register_device(&client, &base, &token_a, ep_a, key).await?;
+    register_device(&client, &base, &token_b, ep_b, key).await?;
+
+    // A 先占用 home-pc。
+    let patch_a = client
+        .patch(format!("{base}/api/v1/devices/{ep_a}"))
+        .bearer_auth(&token_a)
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "home-pc" }))
+        .send()
+        .await?;
+    assert_eq!(patch_a.status(), StatusCode::OK);
+
+    // B 普通 PATCH 抢同一 ID 必须 409。
+    let conflict = client
+        .patch(format!("{base}/api/v1/devices/{ep_b}"))
+        .bearer_auth(&token_b)
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "home-pc" }))
+        .send()
+        .await?;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+    // 未登录强制更改必须 401。
+    let unauth = client
+        .post(format!("{base}/api/v1/devices/{ep_b}/alias/force"))
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "home-pc", "access_key": "s3cret-key" }))
+        .send()
+        .await?;
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 弹窗验证码错误（请求头密钥正确、请求体验证码错误）必须 403，且不夺取。
+    let wrong_code = client
+        .post(format!("{base}/api/v1/devices/{ep_b}/alias/force"))
+        .bearer_auth(&token_b)
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "home-pc", "access_key": "wrong-code" }))
+        .send()
+        .await?;
+    assert_eq!(wrong_code.status(), StatusCode::FORBIDDEN);
+    let still_a = client
+        .get(format!("{base}/api/v1/resolve/home-pc"))
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?;
+    let still_a_body: Value = still_a.json().await?;
+    assert_eq!(still_a_body["endpoint_id"], ep_a);
+
+    // 验证码正确（alias 大小写变体）强制夺取成功，返回 B 的设备视图。
+    let forced = client
+        .post(format!("{base}/api/v1/devices/{ep_b}/alias/force"))
+        .bearer_auth(&token_b)
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "HOME-PC", "access_key": "s3cret-key" }))
+        .send()
+        .await?;
+    assert_eq!(forced.status(), StatusCode::OK);
+    let forced_body: Value = forced.json().await?;
+    assert_eq!(forced_body["endpoint_id"], ep_b);
+    assert_eq!(forced_body["alias"], "home-pc");
+
+    // 解析现在指向 B；A 的设备 alias 已被清除。
+    let resolved = client
+        .get(format!("{base}/api/v1/resolve/home-pc"))
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?;
+    let resolved_body: Value = resolved.json().await?;
+    assert_eq!(resolved_body["endpoint_id"], ep_b);
+    let list_a = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(&token_a)
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?;
+    let list_a_body: Value = list_a.json().await?;
+    assert_eq!(list_a_body["devices"][0]["alias"], Value::Null);
+
+    // 验证码正确但 endpoint 不在自己账号名下必须 404。
+    let cross_account = client
+        .post(format!("{base}/api/v1/devices/{ep_a}/alias/force"))
+        .bearer_auth(&token_b)
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "other-id", "access_key": "s3cret-key" }))
+        .send()
+        .await?;
+    assert_eq!(cross_account.status(), StatusCode::NOT_FOUND);
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// 验证服务端未配置访问密钥时强制更改未启用：一律 403 并说明原因。
+#[tokio::test]
+async fn force_alias_disabled_without_access_key() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, None).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+
+    let token = register_user(&client, &base, "owner_a", None).await?;
+    let ep = "cccccccccccccccccccccccccccccccc";
+    register_device(&client, &base, &token, ep, None).await?;
+
+    let resp = client
+        .post(format!("{base}/api/v1/devices/{ep}/alias/force"))
+        .bearer_auth(&token)
+        .json(&json!({ "alias": "home-pc", "access_key": "anything" }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let body: Value = resp.json().await?;
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("未启用强制更改"),
+        "403 应说明未启用强制更改：{body}"
+    );
+
+    server.shutdown().await?;
+    Ok(())
+}

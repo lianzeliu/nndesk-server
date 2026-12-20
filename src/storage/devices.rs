@@ -656,7 +656,7 @@ impl SqliteStore {
                 // 会自动重新注册，不受影响。
                 tx.execute(
                     "DELETE FROM devices WHERE user_id = ?1 AND role = 'controller'
-                     AND name = ?2 AND os = ?3",
+                     AND LOWER(name) = LOWER(?2) AND os = ?3",
                     params![user_id, name, os],
                 )
                 .map_err(map_sqlite_err)?;

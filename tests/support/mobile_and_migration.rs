@@ -470,10 +470,13 @@ async fn deleting_host_removes_paired_desktop_controller() -> Result<(), Box<dyn
     let ep_host = "host0000000000000000000000000001";
     let ep_ctrl = "ctrl0000000000000000000000000002";
     let ep_orphan = "orph0000000000000000000000000003";
+    let ep_dup = "dup00000000000000000000000000004";
     for payload in [
         json!({ "endpoint_id": ep_host, "name": "厂里电脑", "os": "windows", "role": "host" }),
         json!({ "endpoint_id": ep_ctrl, "name": "厂里电脑", "os": "windows", "role": "controller" }),
-        // 历史残留：主机早已删除、只剩离线桌面主控记录。
+        // 重装残留：同名同 OS 的旧主控记录，离线后不得与现行主控重复计数。
+        json!({ "endpoint_id": ep_dup, "name": "厂里电脑", "os": "windows", "role": "controller" }),
+        // 历史残留：主机早已删除、只剩桌面主控记录（桌面端仍在线心跳也一样）。
         json!({ "endpoint_id": ep_orphan, "name": "旧电脑", "os": "windows", "role": "controller" }),
     ] {
         let resp = client
@@ -484,8 +487,30 @@ async fn deleting_host_removes_paired_desktop_controller() -> Result<(), Box<dyn
             .await?;
         assert_eq!(resp.status(), StatusCode::OK);
     }
-    // 等全部离线（TTL 1s）：配对主控因主机存在仍在白名单，孤儿主控被剔除。
+    // 孤儿主控此刻仍在线（刚注册），无配对主机也必须立即剔除，删后不计数。
+    let list: Value = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(&token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(
+        !list["controller_endpoint_ids"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id == ep_orphan)),
+        "在线孤儿桌面主控不得进入免密白名单"
+    );
+    // 等全部离线（TTL 1s）后只心跳现行主控：同名旧主控记录不得重复计数，
+    // 配对主控仍在白名单，孤儿主控被剔除。
     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let resp = client
+        .post(format!("{base}/api/v1/devices/heartbeat"))
+        .bearer_auth(&token)
+        .json(&json!({ "endpoint_id": ep_ctrl }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
     let list: Value = client
         .get(format!("{base}/api/v1/devices"))
         .bearer_auth(&token)
@@ -496,7 +521,7 @@ async fn deleting_host_removes_paired_desktop_controller() -> Result<(), Box<dyn
     assert_eq!(
         list["controller_endpoint_ids"],
         json!([ep_ctrl]),
-        "离线孤儿桌面主控不得进入免密白名单"
+        "离线孤儿/同名重复桌面主控不得进入免密白名单"
     );
     // 删主机连带真删配对主控记录，白名单与全量列表都不再残留。
     let resp = client

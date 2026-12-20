@@ -259,23 +259,47 @@ pub async fn list_devices(
     let now = Utc::now();
     let records = state.store.list_devices_for_user(auth.user.id).await?;
     // 桌面主控端与同机被控主机成对注册（同名同 OS、不同 endpoint）：主机被删后
-    // 残留的离线桌面主控记录是孤儿（重装累积），不得继续进入免密白名单与计数；
-    // 在线桌面主控与移动端主控（无主机配对、离线保留解锁秒连）不受影响。
-    let host_keys: std::collections::HashSet<(&str, &str)> = records
+    // 残留的桌面主控记录是孤儿（重装累积），不得继续进入免密白名单与计数——
+    // 即使该机桌面端仍在线心跳（主机服务未跑/主机已删）也一样，删后立即不计数。
+    // 同名同 OS 的重复主控记录（重装换 endpoint）只保留在线的；全离线时只保留
+    // 最近活跃一条，避免旧记录把计数撑大。移动端主控无主机配对，不受影响。
+    let host_keys: std::collections::HashSet<(String, &str)> = records
         .iter()
         .filter(|record| record.role == DeviceRole::Host)
-        .map(|record| (record.name.as_str(), record.os.as_str()))
+        .map(|record| (record.name.to_lowercase(), record.os.as_str()))
         .collect();
-    let controller_endpoint_ids = records
+    let mut controller_endpoint_ids: Vec<String> = Vec::new();
+    let mut online_desktop_keys: std::collections::HashSet<(String, &str)> =
+        std::collections::HashSet::new();
+    let mut latest_offline_desktop: std::collections::HashMap<(String, &str), &DeviceRecord> =
+        std::collections::HashMap::new();
+    for record in records
         .iter()
         .filter(|record| record.role == DeviceRole::Controller)
-        .filter(|record| {
-            record.os.is_mobile()
-                || record.is_online(now, state.config.heartbeat_ttl)
-                || host_keys.contains(&(record.name.as_str(), record.os.as_str()))
-        })
-        .map(|record| record.endpoint_id.clone())
-        .collect();
+    {
+        if record.os.is_mobile() {
+            controller_endpoint_ids.push(record.endpoint_id.clone());
+            continue;
+        }
+        let key = (record.name.to_lowercase(), record.os.as_str());
+        if !host_keys.contains(&key) {
+            continue;
+        }
+        if record.is_online(now, state.config.heartbeat_ttl) {
+            online_desktop_keys.insert(key);
+            controller_endpoint_ids.push(record.endpoint_id.clone());
+        } else {
+            let entry = latest_offline_desktop.entry(key).or_insert(record);
+            if record.last_seen_at > entry.last_seen_at {
+                *entry = record;
+            }
+        }
+    }
+    for (key, record) in latest_offline_desktop {
+        if !online_desktop_keys.contains(&key) {
+            controller_endpoint_ids.push(record.endpoint_id.clone());
+        }
+    }
     let devices = records
         .into_iter()
         .filter(|record| include_controllers || record.role == DeviceRole::Host)

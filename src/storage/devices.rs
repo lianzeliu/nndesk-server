@@ -614,15 +614,15 @@ impl SqliteStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
-            let alias: Option<Option<String>> = tx
+            let target: Option<(Option<String>, String, String, String)> = tx
                 .query_row(
-                    "SELECT alias FROM devices WHERE user_id = ?1 AND endpoint_id = ?2",
+                    "SELECT alias, name, os, role FROM devices WHERE user_id = ?1 AND endpoint_id = ?2",
                     params![user_id, endpoint_id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()
                 .map_err(map_sqlite_err)?;
-            let Some(alias) = alias else {
+            let Some((alias, name, os, role)) = target else {
                 return Err(ServerError::NotFound(format!(
                     "未找到当前账号下的设备 {endpoint_id}"
                 )));
@@ -646,6 +646,18 @@ impl SqliteStore {
                 tx.execute(
                     "DELETE FROM devices WHERE user_id = ?1 AND endpoint_id = ?2",
                     params![user_id, endpoint_id],
+                )
+                .map_err(map_sqlite_err)?;
+            }
+            if role == "host" {
+                // 桌面主控端与同机被控主机成对注册（同名同 OS、不同 endpoint）：
+                // 删主机时连带真删同名同 OS 的主控记录，否则残留记录继续进入
+                // 免密白名单与「含 N 台免密主控端」计数；机器仍登录时下轮同步
+                // 会自动重新注册，不受影响。
+                tx.execute(
+                    "DELETE FROM devices WHERE user_id = ?1 AND role = 'controller'
+                     AND name = ?2 AND os = ?3",
+                    params![user_id, name, os],
                 )
                 .map_err(map_sqlite_err)?;
             }

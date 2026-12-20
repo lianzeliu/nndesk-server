@@ -449,3 +449,80 @@ async fn mobile_controller_isolation_whitelist_and_logout_revocation_loop()
     server.shutdown().await?;
     Ok(())
 }
+
+/// 回归：桌面主控端与同机被控主机成对注册，删主机必须连带清理同名同 OS 主控记录；
+/// 主机已删残留的离线桌面主控孤儿不得进入免密白名单（重装累积「含 N 台免密主控端」）。
+#[tokio::test]
+async fn deleting_host_removes_paired_desktop_controller() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, RegistrationMode::Open, None, 1).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+    let reg: Value = client
+        .post(format!("{base}/api/v1/auth/register"))
+        .json(&json!({ "username": "carol_pair", "password": "StrongPassword!333" }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let token = reg["token"].as_str().ok_or("缺少 token")?.to_owned();
+    let ep_host = "host0000000000000000000000000001";
+    let ep_ctrl = "ctrl0000000000000000000000000002";
+    let ep_orphan = "orph0000000000000000000000000003";
+    for payload in [
+        json!({ "endpoint_id": ep_host, "name": "厂里电脑", "os": "windows", "role": "host" }),
+        json!({ "endpoint_id": ep_ctrl, "name": "厂里电脑", "os": "windows", "role": "controller" }),
+        // 历史残留：主机早已删除、只剩离线桌面主控记录。
+        json!({ "endpoint_id": ep_orphan, "name": "旧电脑", "os": "windows", "role": "controller" }),
+    ] {
+        let resp = client
+            .post(format!("{base}/api/v1/devices/register"))
+            .bearer_auth(&token)
+            .json(&payload)
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    // 等全部离线（TTL 1s）：配对主控因主机存在仍在白名单，孤儿主控被剔除。
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let list: Value = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(&token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        list["controller_endpoint_ids"],
+        json!([ep_ctrl]),
+        "离线孤儿桌面主控不得进入免密白名单"
+    );
+    // 删主机连带真删配对主控记录，白名单与全量列表都不再残留。
+    let resp = client
+        .delete(format!("{base}/api/v1/devices/{ep_host}"))
+        .bearer_auth(&token)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let list: Value = client
+        .get(format!("{base}/api/v1/devices?include_controllers=true"))
+        .bearer_auth(&token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(list["controller_endpoint_ids"], json!([]));
+    let remaining: Vec<&str> = list["devices"]
+        .as_array()
+        .ok_or("缺少 devices 数组")?
+        .iter()
+        .filter_map(|d| d["endpoint_id"].as_str())
+        .collect();
+    assert!(
+        !remaining.contains(&ep_ctrl),
+        "删主机必须连带删除配对桌面主控记录"
+    );
+    server.shutdown().await?;
+    Ok(())
+}

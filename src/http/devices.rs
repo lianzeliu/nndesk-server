@@ -258,9 +258,22 @@ pub async fn list_devices(
     let include_controllers = parse_include_controllers(uri.query())?;
     let now = Utc::now();
     let records = state.store.list_devices_for_user(auth.user.id).await?;
+    // 桌面主控端与同机被控主机成对注册（同名同 OS、不同 endpoint）：主机被删后
+    // 残留的离线桌面主控记录是孤儿（重装累积），不得继续进入免密白名单与计数；
+    // 在线桌面主控与移动端主控（无主机配对、离线保留解锁秒连）不受影响。
+    let host_keys: std::collections::HashSet<(&str, &str)> = records
+        .iter()
+        .filter(|record| record.role == DeviceRole::Host)
+        .map(|record| (record.name.as_str(), record.os.as_str()))
+        .collect();
     let controller_endpoint_ids = records
         .iter()
         .filter(|record| record.role == DeviceRole::Controller)
+        .filter(|record| {
+            record.os.is_mobile()
+                || record.is_online(now, state.config.heartbeat_ttl)
+                || host_keys.contains(&(record.name.as_str(), record.os.as_str()))
+        })
         .map(|record| record.endpoint_id.clone())
         .collect();
     let devices = records

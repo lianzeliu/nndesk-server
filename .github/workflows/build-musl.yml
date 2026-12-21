@@ -72,6 +72,11 @@ jobs:
           path: nndesk-server-aarch64-musl.tar.gz
           if-no-files-found: error
 
+      - name: Delete old rolling release (so tag moves to this commit)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release delete musl-latest --yes --cleanup-tag || true
+
       - name: Publish to rolling release (OpenWrt package downloads this)
         uses: softprops/action-gh-release@v2
         with:

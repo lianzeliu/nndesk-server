@@ -172,23 +172,60 @@ async fn open_registration_login_me_logout_and_hashed_token_storage()
     Ok(())
 }
 
-/// 验证关闭注册模式（`closed`）与邀请码模式（`invite`）的准入控制边界。
+/// 验证关闭注册模式（`closed`）与邀请码模式（`invite`）的准入控制边界、健康检查模式字段与结构化错误码。
 #[tokio::test]
 async fn closed_and_invite_registration_modes_enforce_policy()
 -> Result<(), Box<dyn std::error::Error>> {
     let closed_dir = TempDir::new()?;
-    let closed_srv = start_test_server(&closed_dir, RegistrationMode::Closed, None, 90).await?;
     let client = test_http_client()?;
 
+    // 先在开放模式创建已有账号，供后续关闭注册后验证登录仍可用。
+    let seed_srv = start_test_server(&closed_dir, RegistrationMode::Open, None, 90).await?;
+    let seed_base = seed_srv.http_base_url();
+    let seed_reg = client
+        .post(format!("{seed_base}/api/v1/auth/register"))
+        .json(&json!({
+            "username": "existing_user",
+            "password": "StrongPassword!123"
+        }))
+        .send()
+        .await?;
+    assert_eq!(seed_reg.status(), StatusCode::CREATED);
+    seed_srv.shutdown().await?;
+
+    let closed_srv = start_test_server(&closed_dir, RegistrationMode::Closed, None, 90).await?;
+    let closed_base = closed_srv.http_base_url();
+    let closed_health: Value = client
+        .get(format!("{closed_base}/api/v1/health"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(closed_health["registration_mode"], "closed");
+
     let closed_res = client
-        .post(format!(
-            "{}/api/v1/auth/register",
-            closed_srv.http_base_url()
-        ))
+        .post(format!("{closed_base}/api/v1/auth/register"))
         .json(&json!({ "username": "bob", "password": "StrongPassword!123" }))
         .send()
         .await?;
     assert_eq!(closed_res.status(), StatusCode::FORBIDDEN);
+    let closed_body: Value = closed_res.json().await?;
+    assert_eq!(closed_body["error"]["code"], "registration_closed");
+    assert_eq!(
+        closed_body["error"]["message"],
+        "禁止操作：当前服务器已关闭新账号注册"
+    );
+
+    // 关闭注册只禁止新账号，已有账号仍可正常登录。
+    let existing_login = client
+        .post(format!("{closed_base}/api/v1/auth/login"))
+        .json(&json!({
+            "username": "existing_user",
+            "password": "StrongPassword!123"
+        }))
+        .send()
+        .await?;
+    assert_eq!(existing_login.status(), StatusCode::OK);
     closed_srv.shutdown().await?;
 
     let invite_dir = TempDir::new()?;
@@ -200,16 +237,29 @@ async fn closed_and_invite_registration_modes_enforce_policy()
     )
     .await?;
     let base = invite_srv.http_base_url();
+    let invite_health: Value = client
+        .get(format!("{base}/api/v1/health"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(invite_health["registration_mode"], "invite");
 
-    // 缺少邀请码拒绝 403。
+    // 缺少邀请码拒绝 403，并返回可机读的 invite_code_invalid。
     let missing_code = client
         .post(format!("{base}/api/v1/auth/register"))
         .json(&json!({ "username": "carol", "password": "StrongPassword!123" }))
         .send()
         .await?;
     assert_eq!(missing_code.status(), StatusCode::FORBIDDEN);
+    let missing_body: Value = missing_code.json().await?;
+    assert_eq!(missing_body["error"]["code"], "invite_code_invalid");
+    assert_eq!(
+        missing_body["error"]["message"],
+        "禁止操作：邀请码无效或缺失"
+    );
 
-    // 错误邀请码拒绝 403。
+    // 错误邀请码拒绝 403，错误码与缺失一致。
     let wrong_code = client
         .post(format!("{base}/api/v1/auth/register"))
         .json(&json!({
@@ -220,14 +270,16 @@ async fn closed_and_invite_registration_modes_enforce_policy()
         .send()
         .await?;
     assert_eq!(wrong_code.status(), StatusCode::FORBIDDEN);
+    let wrong_body: Value = wrong_code.json().await?;
+    assert_eq!(wrong_body["error"]["code"], "invite_code_invalid");
 
-    // 正确邀请码允许注册 201。
+    // 正确邀请码（含首尾空白应自动 trim）允许注册 201。
     let ok_reg = client
         .post(format!("{base}/api/v1/auth/register"))
         .json(&json!({
             "username": "carol",
             "password": "StrongPassword!123",
-            "invite_code": "TEAM-SECRET-2026"
+            "invite_code": "  TEAM-SECRET-2026  "
         }))
         .send()
         .await?;

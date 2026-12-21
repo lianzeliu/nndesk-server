@@ -87,9 +87,8 @@ pub async fn register(
             state.register_limiter.check_allowed(&client_ip, now)?;
         }
         RegistrationMode::Closed => {
-            return Err(ServerError::Forbidden(
-                "当前服务器已关闭新账号注册".to_owned(),
-            ));
+            // 保持 403 与既有中文文案兼容旧客户端，同时以独立错误码区分关闭注册与邀请码错误。
+            return Err(ServerError::RegistrationClosed);
         }
         RegistrationMode::Invite => {
             state
@@ -101,7 +100,7 @@ pub async fn register(
                 state
                     .rate_limiter
                     .record_failure(INVITE_RATE_LIMIT_SUBJECT, &client_ip, now);
-                return Err(ServerError::Forbidden("邀请码无效或缺失".to_owned()));
+                return Err(ServerError::InviteCodeInvalid);
             }
             state
                 .rate_limiter

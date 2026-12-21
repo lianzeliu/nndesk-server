@@ -23,9 +23,17 @@ pub enum ServerError {
     #[error("参数无效（{field}）：{reason}")]
     InvalidInput { field: &'static str, reason: String },
 
-    /// 账号注册策略禁止或邀请码无效。
+    /// 通用禁止操作（保留给其余策略拒绝场景，状态码保持 403）。
     #[error("禁止操作：{0}")]
     Forbidden(String),
+
+    /// 邀请码模式（`invite`）下缺失或错误的邀请码；独立错误码便于客户端精准引导用户输入邀请码。
+    #[error("禁止操作：邀请码无效或缺失")]
+    InviteCodeInvalid,
+
+    /// 注册已关闭（`closed`）；独立错误码便于客户端区分「关闭注册」与「邀请码错误」而无需解析中文文案。
+    #[error("禁止操作：当前服务器已关闭新账号注册")]
+    RegistrationClosed,
 
     /// 未认证、密码错误、令牌失效或已被吊销。
     #[error("认证失败：{0}")]
@@ -75,6 +83,8 @@ impl ServerError {
             Self::Config(_) => (StatusCode::INTERNAL_SERVER_ERROR, "config_error"),
             Self::InvalidInput { .. } => (StatusCode::BAD_REQUEST, "invalid_input"),
             Self::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
+            Self::InviteCodeInvalid => (StatusCode::FORBIDDEN, "invite_code_invalid"),
+            Self::RegistrationClosed => (StatusCode::FORBIDDEN, "registration_closed"),
             Self::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "unauthorized"),
             Self::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
             Self::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
@@ -91,6 +101,8 @@ impl ServerError {
         match self {
             Self::InvalidInput { .. }
             | Self::Forbidden(_)
+            | Self::InviteCodeInvalid
+            | Self::RegistrationClosed
             | Self::Unauthorized(_)
             | Self::NotFound(_)
             | Self::Conflict(_)

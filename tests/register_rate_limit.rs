@@ -15,7 +15,7 @@ use nndesk_server::{
     security::PasswordHashParams,
 };
 use reqwest::{Client, StatusCode};
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 /// 辅助函数：构造快速测试 Argon2id 参数。
@@ -83,7 +83,19 @@ async fn register_invite_mode_locks_out_brute_force_per_client_ip()
         .send()
         .await?;
     assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert!(locked.headers().get("retry-after").is_some());
+    // 响应头与 JSON 体必须携带同一退避秒数，避免客户端按两套不一致的重试时间恢复。
+    let retry_after_secs = locked
+        .headers()
+        .get("retry-after")
+        .ok_or("缺少 Retry-After 响应头")?
+        .to_str()?
+        .parse::<u64>()?;
+    let locked_body: Value = locked.json().await?;
+    assert_eq!(locked_body["error"]["code"], "too_many_requests");
+    assert_eq!(
+        locked_body["error"]["retry_after_secs"].as_u64(),
+        Some(retry_after_secs)
+    );
 
     // 3) 其他正常客户端 IP 持正确邀请码不受攻击者锁定影响。
     let ok = client

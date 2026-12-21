@@ -180,7 +180,7 @@ disable_relay_quic = false
 registration_mode = "invite"
 # 使用 `openssl rand -hex 16` 生成后填入；留空会在 invite 模式下启动失败（安全默认）
 invite_code = ""
-heartbeat_ttl_secs = 90
+heartbeat_ttl_secs = 30
 session_ttl_secs = 2592000
 # 可选：挂载 nnDesk Web 静态包至 /web/，并配置可信反代与受控 CORS
 # web_dir = "./nndesk-web"

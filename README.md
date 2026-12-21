@@ -180,7 +180,7 @@ disable_relay_quic = false
 registration_mode = "invite"
 # Generate with `openssl rand -hex 16`; leaving it empty makes invite mode fail closed at startup.
 invite_code = ""
-heartbeat_ttl_secs = 90
+heartbeat_ttl_secs = 30
 session_ttl_secs = 2592000
 # Optional: host nnDesk Web static bundle at /web/ and harden proxy/CORS boundaries
 # web_dir = "./nndesk-web"

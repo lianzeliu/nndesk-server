@@ -28,8 +28,8 @@ pub const DEFAULT_RELAY_QUIC_BIND: &str = "0.0.0.0:7842";
 pub const DEFAULT_RELAY_QUIC_PORT: u16 = 7842;
 /// 默认数据目录（存放 SQLite 数据库文件与自动签发的 QAD 证书）。
 pub const DEFAULT_DATA_DIR: &str = "./data";
-/// 默认设备在线心跳有效期（秒）。
-pub const DEFAULT_HEARTBEAT_TTL_SECS: u64 = 90;
+/// 默认设备在线心跳有效期（秒）：对齐 RustDesk（心跳 15s/超时 30s），容忍丢 1 次心跳。
+pub const DEFAULT_HEARTBEAT_TTL_SECS: u64 = 30;
 /// 默认会话 Bearer Token 有效期（30 天）。
 pub const DEFAULT_SESSION_TTL_SECS: u64 = 30 * 24 * 3600;
 /// 最大允许加载的 TOML 配置文件字节数（1 MiB），防止恶意大文件消耗内存。
@@ -169,7 +169,7 @@ pub struct CliArgs {
     #[arg(long, env = "NNDESK_SERVER_ACCESS_KEY", hide_env_values = true)]
     pub access_key: Option<String>,
 
-    /// 设备在线判定心跳超时（秒，默认 90）。
+    /// 设备在线判定心跳超时（秒，默认 30）。
     #[arg(long, env = "NNDESK_SERVER_HEARTBEAT_TTL_SECS")]
     pub heartbeat_ttl_secs: Option<u64>,
 

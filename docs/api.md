@@ -18,7 +18,7 @@
 1. 调用 `GET /api/v1/health` 探测连通性，读取 `relay_url`、`relay_quic_port`（UDP QAD 端口，默认 `7842`）、`relay_quic_cert_pem`（QAD 证书固定 PEM）与 `registration_mode`，自动配置 Iroh `RelayPolicy::Custom([relay_url])` 与自定义 QAD 端口/额外信任根证书（严禁跳过 TLS 校验）。支持新版发现协议的客户端可额外读取可选 `nat_discovery`（v2）获取显式对外 STUN 站点与逐中继 QAD 端点；旧客户端忽略该字段仍按旧字段工作。
 2. 调用 `POST /api/v1/auth/register` 或 `POST /api/v1/auth/login` 获取 `token` 与 `expires_at`（客户端将 `token` 存入加密 `SecretVault`）。
 3. 应用启动后调用 `POST /api/v1/devices/register`（`os: "windows" | "macos" | "linux"`，`role` 可省略默认 `"host"`）将本机持久 `endpoint_id`、设备名、操作系统、当前中继与直连地址绑定到账号。
-4. 按推荐周期（如每 `30s`，严格小于服务端默认 `heartbeat_ttl = 90s`）调用 `POST /api/v1/devices/heartbeat` 续期在线态并上报最新直连地址。
+4. 按推荐周期（如每 `15s`，严格小于服务端默认 `heartbeat_ttl = 30s`）调用 `POST /api/v1/devices/heartbeat` 续期在线态并上报最新直连地址。
 5. 调用 `GET /api/v1/devices` 拉取名下受控主机列表 `devices`（用于渲染本地设备簿），并读取响应顶层 `controller_endpoint_ids` 与 `devices[*].endpoint_id` 一并合成「同账号免 PIN 控制」`trusted_peers` 白名单。
 6. 退出登录时调用 `POST /api/v1/auth/logout` 吊销当前会话令牌并清理本地缓存。
 

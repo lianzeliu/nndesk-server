@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -71,3 +71,10 @@ jobs:
           name: nndesk-server-aarch64-musl
           path: nndesk-server-aarch64-musl.tar.gz
           if-no-files-found: error
+
+      - name: Publish to rolling release (OpenWrt package downloads this)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: musl-latest
+          name: nndesk-server aarch64 musl (latest)
+          files: nndesk-server-aarch64-musl.tar.gz

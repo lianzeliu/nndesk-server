@@ -43,6 +43,8 @@ pub struct HeartbeatDeviceInput {
     pub endpoint_id: String,
     pub relay_url: Option<String>,
     pub direct_addrs: Option<Vec<String>>,
+    /// 设备上一次心跳自测的往返延迟（毫秒）；`None`（旧客户端/首次）保持库中旧值。
+    pub latency_ms: Option<u32>,
     pub now: DateTime<Utc>,
 }
 
@@ -145,7 +147,7 @@ impl SqliteStore {
             tx.execute(
                 "INSERT INTO devices (
                     user_id, endpoint_id, name, os, role, favorite, wol_mac, wol_broadcast,
-                    relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
+                    relay_url, direct_addrs_json, last_seen_at, created_at, updated_at, latency_ms
                  ) VALUES (?1, ?2, ?3, ?4, ?5, COALESCE(?6, 0), ?7, ?8, ?9, ?10, ?11, ?11, ?11)
                  ON CONFLICT(user_id, endpoint_id) DO UPDATE SET
                     name = excluded.name,
@@ -217,14 +219,16 @@ impl SqliteStore {
             });
             tx.execute(
                 "UPDATE devices
-                 SET relay_url = ?1, direct_addrs_json = ?2, last_seen_at = ?3, updated_at = ?3
+                 SET relay_url = ?1, direct_addrs_json = ?2, last_seen_at = ?3, updated_at = ?3,
+                     latency_ms = COALESCE(?6, latency_ms)
                  WHERE user_id = ?4 AND endpoint_id = ?5",
                 params![
                     device.relay_url,
                     effective_json,
                     now_str,
                     input.user_id,
-                    input.endpoint_id
+                    input.endpoint_id,
+                    input.latency_ms.map(i64::from),
                 ],
             )
             .map_err(map_sqlite_err)?;
@@ -245,7 +249,7 @@ impl SqliteStore {
             let mut stmt = conn
                 .prepare(
                     "SELECT user_id, endpoint_id, name, alias, os, role, favorite, wol_mac, wol_broadcast,
-                            relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
+                            relay_url, direct_addrs_json, last_seen_at, created_at, updated_at, latency_ms
                      FROM devices
                      WHERE user_id = ?1
                      ORDER BY favorite DESC, last_seen_at DESC, LOWER(name) ASC, endpoint_id ASC",
@@ -509,7 +513,7 @@ impl SqliteStore {
             let record = tx
                 .query_row(
                     "SELECT user_id, endpoint_id, name, alias, os, role, favorite, wol_mac, wol_broadcast,
-                            relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
+                            relay_url, direct_addrs_json, last_seen_at, created_at, updated_at, latency_ms
                      FROM devices WHERE rowid = ?1",
                     params![rowid],
                     row_to_device,
@@ -530,6 +534,7 @@ impl SqliteStore {
     pub async fn heartbeat_device_anonymous(
         &self,
         endpoint_id: String,
+        latency_ms: Option<u32>,
         now: DateTime<Utc>,
     ) -> Result<DeviceRecord, ServerError> {
         let now_str = now.to_rfc3339();
@@ -556,15 +561,16 @@ impl SqliteStore {
             };
             tx.execute(
                 "UPDATE devices
-                 SET last_seen_at = ?1, updated_at = ?1
+                 SET last_seen_at = ?1, updated_at = ?1,
+                     latency_ms = COALESCE(?3, latency_ms)
                  WHERE endpoint_id = ?2",
-                params![now_str, endpoint_id],
+                params![now_str, endpoint_id, latency_ms.map(i64::from)],
             )
             .map_err(map_sqlite_err)?;
             let record = tx
                 .query_row(
                     "SELECT user_id, endpoint_id, name, alias, os, role, favorite, wol_mac, wol_broadcast,
-                            relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
+                            relay_url, direct_addrs_json, last_seen_at, created_at, updated_at, latency_ms
                      FROM devices WHERE rowid = ?1",
                     params![rowid],
                     row_to_device,
@@ -586,10 +592,55 @@ impl SqliteStore {
         self.with_conn(move |conn| {
             conn.query_row(
                 "SELECT user_id, endpoint_id, name, alias, os, role, favorite, wol_mac, wol_broadcast,
-                        relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
+                        relay_url, direct_addrs_json, last_seen_at, created_at, updated_at, latency_ms
                  FROM devices
                  WHERE lower(alias) = lower(?1)",
                 params![alias],
+                row_to_device,
+            )
+            .optional()
+            .map_err(map_sqlite_err)?
+            .transpose()
+        })
+        .await
+    }
+
+    pub async fn list_orphan_aliases(&self) -> Result<Vec<(String, String, String)>, ServerError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT name, os, alias FROM devices
+                     WHERE user_id IS NULL AND alias IS NOT NULL",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(map_sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(map_sqlite_err)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn find_device_by_endpoint(
+        &self,
+        endpoint_id: String,
+    ) -> Result<Option<DeviceRecord>, ServerError> {
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT user_id, endpoint_id, name, alias, os, role, favorite, wol_mac, wol_broadcast,
+                        relay_url, direct_addrs_json, last_seen_at, created_at, updated_at, latency_ms
+                 FROM devices WHERE endpoint_id = ?1 ORDER BY user_id IS NULL ASC LIMIT 1",
+                params![endpoint_id],
                 row_to_device,
             )
             .optional()
@@ -698,7 +749,7 @@ fn query_device_in_tx(
 ) -> Result<Option<DeviceRecord>, ServerError> {
     tx.query_row(
         "SELECT user_id, endpoint_id, name, alias, os, role, favorite, wol_mac, wol_broadcast,
-                relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
+                relay_url, direct_addrs_json, last_seen_at, created_at, updated_at, latency_ms
          FROM devices
          WHERE user_id = ?1 AND endpoint_id = ?2",
         params![user_id, endpoint_id],
@@ -726,6 +777,7 @@ fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<DeviceRecor
     let last_seen_raw: String = row.get(11)?;
     let created_raw: String = row.get(12)?;
     let updated_raw: String = row.get(13)?;
+    let latency_ms: Option<i64> = row.get(14)?;
 
     let parsed = (|| -> Result<DeviceRecord, ServerError> {
         let os = DeviceOs::parse(&os_raw)?;
@@ -744,6 +796,7 @@ fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<DeviceRecor
             wol_broadcast,
             relay_url,
             direct_addrs,
+            latency_ms: latency_ms.and_then(|v| u32::try_from(v).ok()),
             last_seen_at: parse_rfc3339(&last_seen_raw)?,
             created_at: parse_rfc3339(&created_raw)?,
             updated_at: parse_rfc3339(&updated_raw)?,

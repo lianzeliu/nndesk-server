@@ -50,6 +50,22 @@ pub struct HeartbeatRequest {
     pub relay_url: Option<String>,
     #[serde(default)]
     pub direct_addrs: Option<Vec<String>>,
+    /// 设备上一次心跳自测到服务端的往返延迟（毫秒）；旧客户端不带时为 `None`。
+    #[serde(default)]
+    pub latency_ms: Option<u32>,
+}
+
+/// 免登录心跳可选请求体：旧客户端发的是 name/os 等字段（此前服务端不读 body），
+/// 新客户端额外带上一次心跳自测的 `latency_ms`；无 body/字段缺失均兼容。
+#[derive(Debug, Default, Deserialize)]
+pub struct AnonymousHeartbeatRequest {
+    #[serde(default)]
+    pub latency_ms: Option<u32>,
+}
+
+/// 钳制客户端上报的延迟到合理范围，防脏数据把卡片显示撑成天文数字。
+fn clamp_latency_ms(raw: Option<u32>) -> Option<u32> {
+    raw.map(|v| v.min(60_000))
 }
 
 /// 区分 PATCH 请求中“未提供字段”与“显式提供 `null` 清除字段”的三态反序列化辅助。
@@ -92,6 +108,8 @@ pub struct DeviceView {
     pub direct_addrs: Vec<String>,
     pub last_seen_at: String,
     pub online: bool,
+    /// 设备自测到服务端的最近心跳往返延迟（毫秒）；离线或未上报时为 `null`。
+    pub latency_ms: Option<u32>,
 }
 
 /// `GET /api/v1/devices` 响应载荷。
@@ -126,6 +144,8 @@ fn to_device_view(
         direct_addrs: record.direct_addrs,
         last_seen_at: record.last_seen_at.to_rfc3339(),
         online,
+        // 离线设备的延迟是历史值，返回 null 避免卡片显示过期数字。
+        latency_ms: if online { record.latency_ms } else { None },
     }
 }
 
@@ -236,6 +256,7 @@ pub async fn heartbeat_device(
             endpoint_id: endpoint_id.as_str().to_owned(),
             relay_url,
             direct_addrs,
+            latency_ms: clamp_latency_ms(payload.latency_ms),
             now,
         })
         .await?;
@@ -300,8 +321,37 @@ pub async fn list_devices(
             controller_endpoint_ids.push(record.endpoint_id.clone());
         }
     }
+    // alias 可能绑在同名同 OS 的主控/残留行上（改 ID 时身份不一致），
+    // 主机行无 alias 时继承过来，其他机同步才能看到新 ID。
+    let mut alias_by_key: std::collections::HashMap<(String, String), String> = state
+        .store
+        .list_orphan_aliases()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(name, os, alias)| ((name.to_lowercase(), os), alias))
+        .collect();
+    alias_by_key.extend(
+        records
+            .iter()
+            .filter(|r| r.role != DeviceRole::Host)
+            .filter_map(|r| {
+                r.alias
+                    .clone()
+                    .map(|a| ((r.name.to_lowercase(), r.os.as_str().to_owned()), a))
+            })
+            .collect::<Vec<_>>(),
+    );
     let devices = records
         .into_iter()
+        .map(|mut record| {
+            if record.role == DeviceRole::Host && record.alias.is_none() {
+                record.alias = alias_by_key
+                    .get(&(record.name.to_lowercase(), record.os.as_str().to_owned()))
+                    .cloned();
+            }
+            record
+        })
         .filter(|record| include_controllers || record.role == DeviceRole::Host)
         .map(|record| to_device_view(record, now, state.config.heartbeat_ttl))
         .collect();
@@ -495,10 +545,12 @@ pub async fn bind_alias(
 ///
 /// 安全底线与免登录绑定一致：服务端未配置 `--access-key` 时未启用（403）；
 /// 已配置时请求先经 `X-Access-Key` 中间件鉴权。endpoint 无任何设备行返回
-/// 404 且不创建（须先绑定 alias 或登录注册）。无请求体，返回更新后的设备视图。
+/// 404 且不创建（须先绑定 alias 或登录注册）。请求体可选（可带 `latency_ms`），
+/// 返回更新后的设备视图。
 pub async fn heartbeat_device_anonymous(
     State(state): State<AppState>,
     Path(raw_endpoint_id): Path<String>,
+    payload: Option<Json<AnonymousHeartbeatRequest>>,
 ) -> Result<Json<DeviceView>, ServerError> {
     let endpoint_id = EndpointIdStr::parse(&raw_endpoint_id)?;
     if state.config.access_key.is_none() {
@@ -510,7 +562,11 @@ pub async fn heartbeat_device_anonymous(
     let now = Utc::now();
     let record = state
         .store
-        .heartbeat_device_anonymous(endpoint_id.as_str().to_owned(), now)
+        .heartbeat_device_anonymous(
+            endpoint_id.as_str().to_owned(),
+            clamp_latency_ms(payload.and_then(|Json(body)| body.latency_ms)),
+            now,
+        )
         .await?;
 
     Ok(Json(to_device_view(
@@ -545,6 +601,8 @@ pub struct ResolveAliasResponse {
     pub os: DeviceOs,
     pub online: bool,
     pub relay_url: Option<String>,
+    /// 设备自测到服务端的最近心跳往返延迟（毫秒）；离线或未上报时为 `null`。
+    pub latency_ms: Option<u32>,
 }
 
 /// `GET /api/v1/resolve/{alias}`：按自定义 ID 解析目标设备（免账号登录；
@@ -571,5 +629,31 @@ pub async fn resolve_alias(
         os: record.os,
         online,
         relay_url: record.relay_url,
+        latency_ms: if online { record.latency_ms } else { None },
+    }))
+}
+
+/// `GET /api/v1/resolve-endpoint/{endpoint_id}`：按 endpoint 反查当前 alias，
+/// 供已保存设备在对方改 ID 后自动同步新 ID（旧 alias 已解析不到）。
+pub async fn resolve_endpoint(
+    State(state): State<AppState>,
+    Path(raw_endpoint_id): Path<String>,
+) -> Result<Json<ResolveAliasResponse>, ServerError> {
+    let endpoint_id = EndpointIdStr::parse(&raw_endpoint_id)?;
+    let now = Utc::now();
+    let record = state
+        .store
+        .find_device_by_endpoint(endpoint_id.as_str().to_owned())
+        .await?
+        .ok_or_else(|| ServerError::NotFound("设备未注册".to_owned()))?;
+    let online = record.is_online(now, state.config.heartbeat_ttl);
+    Ok(Json(ResolveAliasResponse {
+        endpoint_id: record.endpoint_id,
+        name: record.name,
+        alias: record.alias.unwrap_or_default(),
+        os: record.os,
+        online,
+        relay_url: record.relay_url,
+        latency_ms: if online { record.latency_ms } else { None },
     }))
 }

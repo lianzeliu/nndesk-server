@@ -8,7 +8,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use crate::{error::ServerError, storage::map_sqlite_err};
 
 /// 当前服务端支持的最高 SQLite schema 版本号。
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = 4;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = 5;
 
 /// 原子执行数据库表结构迁移，并拒绝高于当前服务端版本的未来 schema 防止静默损坏。
 pub(super) fn run_migrations(conn: &mut Connection) -> Result<(), ServerError> {
@@ -174,6 +174,21 @@ pub(super) fn run_migrations(conn: &mut Connection) -> Result<(), ServerError> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             params![4_i64, applied_at],
+        )
+        .map_err(map_sqlite_err)?;
+    }
+
+    if current < 5 {
+        // v4 -> v5：为 devices 补齐 latency_ms 列，存设备自测到服务端的心跳
+        // 往返延迟（毫秒），供设备列表卡片展示；旧客户端不上报保持 NULL。
+        if !table_has_column(&tx, "devices", "latency_ms")? {
+            tx.execute_batch("ALTER TABLE devices ADD COLUMN latency_ms INTEGER;")
+                .map_err(map_sqlite_err)?;
+        }
+        let applied_at = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![5_i64, applied_at],
         )
         .map_err(map_sqlite_err)?;
     }

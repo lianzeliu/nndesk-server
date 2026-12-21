@@ -377,6 +377,8 @@ pub struct DeviceRecord {
     pub wol_broadcast: Option<String>,
     pub relay_url: Option<String>,
     pub direct_addrs: Vec<String>,
+    /// 设备自测到服务端的最近一次心跳往返延迟（毫秒）；旧客户端未上报时为 `None`。
+    pub latency_ms: Option<u32>,
     pub last_seen_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

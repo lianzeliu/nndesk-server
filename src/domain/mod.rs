@@ -26,7 +26,7 @@ pub const MIN_USERNAME_LEN: usize = 3;
 /// 用户名最大长度。
 pub const MAX_USERNAME_LEN: usize = 32;
 /// 密码最小长度。
-pub const MIN_PASSWORD_LEN: usize = 8;
+pub const MIN_PASSWORD_LEN: usize = 1;
 /// 密码最大长度（字节）。
 pub const MAX_PASSWORD_BYTES: usize = 128;
 /// 单台设备最多保存的直连候选地址条数，防止恶意超大 JSON 膨胀数据库。

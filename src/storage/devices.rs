@@ -147,7 +147,7 @@ impl SqliteStore {
             tx.execute(
                 "INSERT INTO devices (
                     user_id, endpoint_id, name, os, role, favorite, wol_mac, wol_broadcast,
-                    relay_url, direct_addrs_json, last_seen_at, created_at, updated_at, latency_ms
+                    relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
                  ) VALUES (?1, ?2, ?3, ?4, ?5, COALESCE(?6, 0), ?7, ?8, ?9, ?10, ?11, ?11, ?11)
                  ON CONFLICT(user_id, endpoint_id) DO UPDATE SET
                     name = excluded.name,

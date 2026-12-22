@@ -6,6 +6,7 @@ use axum::{Json, extract::State, http::StatusCode};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio::task;
+use tracing::{info, warn};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -143,6 +144,7 @@ pub async fn register(
         .create_session(user.id.clone(), token_hash, now, state.config.session_ttl)
         .await?;
 
+    info!(peer_ip = %client_ip, username = %user.username, "账号注册成功");
     Ok((
         StatusCode::CREATED,
         Json(AuthResponse {
@@ -198,22 +200,26 @@ pub async fn login(
             .map_err(|err| ServerError::Internal(format!("密码校验后台任务异常：{err}")))??;
 
     let Some(user) = user_opt else {
+        warn!(peer_ip = %client_ip, username = %username.as_str(), "账号登录失败（用户名或密码错误）");
         state.rate_limiter.record_failure(&subject, &client_ip, now);
         return Err(ServerError::Unauthorized("用户名或密码错误".to_owned()));
     };
 
     // 先核验口令正确性再检查禁用状态，避免未授权攻击者在不知密码的情况下枚举已禁用账号。
     if !verified {
+        warn!(peer_ip = %client_ip, username = %user.username, "账号登录失败（用户名或密码错误）");
         state.rate_limiter.record_failure(&subject, &client_ip, now);
         return Err(ServerError::Unauthorized("用户名或密码错误".to_owned()));
     }
 
     if user.disabled {
+        warn!(peer_ip = %client_ip, username = %user.username, "账号登录失败（账号已被禁用）");
         state.rate_limiter.record_failure(&subject, &client_ip, now);
         return Err(ServerError::Unauthorized("账号已被禁用".to_owned()));
     }
 
     state.rate_limiter.record_success(&subject, &client_ip);
+    info!(peer_ip = %client_ip, username = %user.username, "账号登录成功");
     let (token, token_hash) = issue_bearer_token()?;
     let session = state
         .store
@@ -233,12 +239,14 @@ pub async fn login(
 /// `POST /api/v1/auth/logout`：吊销当前请求携带的会话 Token。
 pub async fn logout(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     auth: AuthenticatedSession,
 ) -> Result<Json<StatusOkResponse>, ServerError> {
     let _ = state
         .store
         .revoke_session(auth.session.token_hash, Utc::now())
         .await?;
+    info!(peer_ip = %client_ip, username = %auth.user.username, "账号登出");
     Ok(Json(StatusOkResponse { status: "ok" }))
 }
 

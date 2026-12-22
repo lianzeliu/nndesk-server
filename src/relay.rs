@@ -251,11 +251,13 @@ struct AccessKeyControl {
 
 impl AccessControl for AccessKeyControl {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
-        let provided = request.auth_token().unwrap_or_default();
+        let raw = request.auth_token().unwrap_or_default();
+        let provided = raw.trim();
         if !provided.is_empty() && constant_time_eq(provided.as_bytes(), self.access_key.as_bytes())
         {
             Access::Allow
         } else {
+            warn!(token_len = provided.len(), "中继连接鉴权被拒（0=未带密钥）");
             Access::Deny {
                 reason: Some("missing or invalid access key".to_owned()),
             }

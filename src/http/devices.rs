@@ -9,6 +9,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
+use tracing::{info, warn};
 
 use crate::{
     domain::{
@@ -17,7 +18,7 @@ use crate::{
         normalize_optional_relay_url, normalize_wol_broadcast, resolve_device_role,
     },
     error::ServerError,
-    http::{AppState, AuthenticatedSession, auth::StatusOkResponse},
+    http::{AppState, AuthenticatedSession, ClientIp, auth::StatusOkResponse},
     security::constant_time_eq,
     storage::{BindAliasInput, HeartbeatDeviceInput, PatchDeviceInput, RegisterDeviceInput},
 };
@@ -364,6 +365,7 @@ pub async fn list_devices(
 /// `PATCH /api/v1/devices/{endpoint_id}`：局部更新当前账号下设备名称、收藏或 WoL，跨账号严格 404。
 pub async fn patch_device(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     auth: AuthenticatedSession,
     Path(raw_endpoint_id): Path<String>,
     Json(payload): Json<PatchDeviceRequest>,
@@ -393,6 +395,7 @@ pub async fn patch_device(
         Some(Some(raw)) => Some(Some(normalize_wol_broadcast(&raw)?)),
     };
 
+    let alias_changed = alias.is_some();
     let now = Utc::now();
     let record = state
         .store
@@ -409,6 +412,15 @@ pub async fn patch_device(
             now,
         )
         .await?;
+    if alias_changed {
+        info!(
+            peer_ip = %client_ip,
+            hostname = %record.name,
+            alias = record.alias.as_deref().unwrap_or(""),
+            username = %auth.user.username,
+            "自定义 ID 已更改"
+        );
+    }
 
     Ok(Json(to_device_view(
         record,
@@ -436,6 +448,7 @@ pub struct ForceAliasRequest {
 /// 成功后原占用设备的 alias 被清除，返回更新后的本设备视图。
 pub async fn force_set_alias(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     auth: AuthenticatedSession,
     Path(raw_endpoint_id): Path<String>,
     Json(payload): Json<ForceAliasRequest>,
@@ -448,6 +461,12 @@ pub async fn force_set_alias(
         ));
     };
     if !constant_time_eq(payload.access_key.trim().as_bytes(), expected.as_bytes()) {
+        warn!(
+            peer_ip = %client_ip,
+            alias = %alias,
+            username = %auth.user.username,
+            "强制更改自定义 ID 被拒（服务器验证码错误）"
+        );
         return Err(ServerError::Forbidden("服务器验证码错误".to_owned()));
     }
 
@@ -456,6 +475,13 @@ pub async fn force_set_alias(
         .store
         .force_set_device_alias(auth.user.id, endpoint_id.as_str().to_owned(), alias, now)
         .await?;
+    warn!(
+        peer_ip = %client_ip,
+        hostname = %record.name,
+        alias = record.alias.as_deref().unwrap_or(""),
+        username = %auth.user.username,
+        "自定义 ID 已强制夺取"
+    );
 
     Ok(Json(to_device_view(
         record,
@@ -486,6 +512,7 @@ pub struct BindAliasRequest {
 /// 验证码错误 403；不带时占用返回 409。
 pub async fn bind_alias(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     Path(raw_endpoint_id): Path<String>,
     Json(payload): Json<BindAliasRequest>,
 ) -> Result<Json<DeviceView>, ServerError> {
@@ -519,6 +546,11 @@ pub async fn bind_alias(
         None => false,
         Some(code) => {
             if !constant_time_eq(code.trim().as_bytes(), expected.as_bytes()) {
+                warn!(
+                    peer_ip = %client_ip,
+                    alias = %alias,
+                    "免登录强制设置自定义 ID 被拒（服务器验证码错误）"
+                );
                 return Err(ServerError::Forbidden("服务器验证码错误".to_owned()));
             }
             true
@@ -537,6 +569,13 @@ pub async fn bind_alias(
             now,
         })
         .await?;
+    info!(
+        peer_ip = %client_ip,
+        hostname = %record.name,
+        alias = record.alias.as_deref().unwrap_or(""),
+        force,
+        "自定义 ID 已设置（免登录）"
+    );
 
     Ok(Json(to_device_view(
         record,
@@ -585,14 +624,29 @@ pub async fn heartbeat_device_anonymous(
 /// 带自定义 ID 的设备降级为无主行保留 alias（登出后 ID 仍可解析），无 alias 才真删。
 pub async fn delete_device(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     auth: AuthenticatedSession,
     Path(raw_endpoint_id): Path<String>,
 ) -> Result<Json<StatusOkResponse>, ServerError> {
     let endpoint_id = EndpointIdStr::parse(&raw_endpoint_id)?;
+    let identity = state
+        .store
+        .find_device_identity_by_endpoint(endpoint_id.as_str().to_owned())
+        .await
+        .ok()
+        .flatten();
     state
         .store
-        .delete_device(auth.user.id, endpoint_id.as_str().to_owned())
+        .delete_device(auth.user.id.clone(), endpoint_id.as_str().to_owned())
         .await?;
+    let (hostname, alias) = identity.unwrap_or_else(|| ("未注册".to_owned(), None));
+    info!(
+        peer_ip = %client_ip,
+        hostname = %hostname,
+        alias = alias.as_deref().unwrap_or(""),
+        username = %auth.user.username,
+        "设备已删除/解绑"
+    );
     Ok(Json(StatusOkResponse { status: "ok" }))
 }
 

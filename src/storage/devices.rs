@@ -126,15 +126,15 @@ impl SqliteStore {
                         params![input.endpoint_id],
                     )
                     .map_err(map_sqlite_err)?;
-                    if account_row.as_ref().is_some_and(|d| d.alias.is_none()) {
-                        if let Some(alias) = orphan_alias {
-                            tx.execute(
-                                "UPDATE devices SET alias = ?1
-                                 WHERE user_id = ?2 AND endpoint_id = ?3",
-                                params![alias, input.user_id, input.endpoint_id],
-                            )
-                            .map_err(map_sqlite_err)?;
-                        }
+                    if account_row.as_ref().is_some_and(|d| d.alias.is_none())
+                        && let Some(alias) = orphan_alias
+                    {
+                        tx.execute(
+                            "UPDATE devices SET alias = ?1
+                             WHERE user_id = ?2 AND endpoint_id = ?3",
+                            params![alias, input.user_id, input.endpoint_id],
+                        )
+                        .map_err(map_sqlite_err)?;
                     }
                 }
             }
@@ -541,8 +541,7 @@ impl SqliteStore {
                     params![rowid],
                     row_to_device,
                 )
-                .map_err(map_sqlite_err)?
-                .map_err(|err| err)?;
+                .map_err(map_sqlite_err)?;
             tx.commit().map_err(map_sqlite_err)?;
             Ok(record)
         })
@@ -597,8 +596,7 @@ impl SqliteStore {
                     params![rowid],
                     row_to_device,
                 )
-                .map_err(map_sqlite_err)?
-                .map_err(|err| err)?;
+                .map_err(map_sqlite_err)?;
             tx.commit().map_err(map_sqlite_err)?;
             Ok(record)
         })

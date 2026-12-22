@@ -7,15 +7,16 @@
 //! @author kongweiguang
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
 
 use chrono::{DateTime, Utc};
+use iroh_base::EndpointId;
 use iroh_relay::server::{
-    Access, AccessControl, ClientRequest, QuicConfig as IrohQuicConfig,
+    Access, AccessControl, ClientRequest, ConnectionId, QuicConfig as IrohQuicConfig,
     RelayConfig as IrohRelayConfig, Server as IrohRelayServer,
     ServerConfig as IrohRelayServerConfig,
 };
@@ -77,13 +78,14 @@ impl EmbeddedRelay {
         }
 
         let mut relay_cfg = IrohRelayConfig::new(config.relay_bind);
-        if let Some(access_key) = config.access_key.as_deref() {
-            // 配置访问密钥后，中继仅接受 auth_token 与密钥一致的客户端，
-            // 防止陌生人白嫖自建中继带宽或借中继探测在线设备。
-            relay_cfg.access = Arc::new(AccessKeyControl {
-                access_key: access_key.to_owned(),
-                store,
-            });
+        // 始终挂接入控制：配置访问密钥时校验 auth_token 防止陌生人白嫖中继；
+        // 未配置时放行全部，仅记录连接来源供断开日志带客户端信息。
+        relay_cfg.access = Arc::new(AccessKeyControl {
+            access_key: config.access_key.clone(),
+            store,
+            peers: Mutex::new(HashMap::new()),
+        });
+        if config.access_key.is_some() {
             info!("内置 Iroh Relay 已启用访问密钥鉴权（auth_token）");
         }
         let mut server_cfg = IrohRelayServerConfig::default();
@@ -247,11 +249,14 @@ fn normalize_local_connect_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
-/// 基于服务端访问密钥的中继接入控制：仅放行 `auth_token` 与密钥一致的客户端。
+/// 基于服务端访问密钥的中继接入控制：配置密钥时仅放行 `auth_token` 一致的客户端；
+/// 同时记录每条连接的来源 IP，断开日志带 IP+主机名+ID 便于定位是哪台机。
 struct AccessKeyControl {
-    access_key: String,
-    /// 仅用于被拒日志按 endpoint 反查来源机主机名，不参与鉴权判定。
+    access_key: Option<String>,
+    /// 仅用于日志按 endpoint 反查来源机主机名，不参与鉴权判定。
     store: SqliteStore,
+    /// 已放行连接的来源 IP（连接 ID -> IP），断开时取出打日志。
+    peers: Mutex<HashMap<ConnectionId, String>>,
 }
 
 impl std::fmt::Debug for AccessKeyControl {
@@ -260,43 +265,85 @@ impl std::fmt::Debug for AccessKeyControl {
     }
 }
 
+/// 来源 IP：经主端口反代时代理已剥离伪造头并写入真实客户端 IP 的
+/// x-forwarded-for；直连中继端口无此头，记 unknown。
+fn peer_ip_of(request: &ClientRequest) -> String {
+    request
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("unknown")
+        .to_owned()
+}
+
+impl AccessKeyControl {
+    /// 按 endpoint 反查已注册设备的主机名与自定义 ID，未注册返回占位。
+    async fn identity_of(&self, endpoint_id: &str) -> (String, String) {
+        self.store
+            .find_device_identity_by_endpoint(endpoint_id.to_owned())
+            .await
+            .ok()
+            .flatten()
+            .map(|(name, alias)| (name, alias.unwrap_or_default()))
+            .unwrap_or_else(|| ("未注册".to_owned(), String::new()))
+    }
+}
+
 impl AccessControl for AccessKeyControl {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
-        let raw = request.auth_token().unwrap_or_default();
-        let provided = raw.trim();
-        if !provided.is_empty() && constant_time_eq(provided.as_bytes(), self.access_key.as_bytes())
-        {
+        let peer_ip = peer_ip_of(request);
+        let allowed = match self.access_key.as_deref() {
+            None => true,
+            Some(access_key) => {
+                let provided = request.auth_token().unwrap_or_default();
+                let provided = provided.trim();
+                !provided.is_empty() && constant_time_eq(provided.as_bytes(), access_key.as_bytes())
+            }
+        };
+        if allowed {
+            if let Ok(mut peers) = self.peers.lock() {
+                peers.insert(request.connection_id(), peer_ip);
+            }
             Access::Allow
         } else {
-            // 来源 IP：经主端口反代时代理已剥离伪造头并写入真实客户端 IP 的
-            // x-forwarded-for；直连中继端口无此头，记 unknown。
-            let peer_ip = request
-                .headers()
-                .get("x-forwarded-for")
-                .and_then(|value| value.to_str().ok())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .unwrap_or("unknown");
+            let provided_len = request.auth_token().unwrap_or_default().trim().len();
             let endpoint_id = request.endpoint_id().to_string();
-            let (hostname, alias) = self
-                .store
-                .find_device_identity_by_endpoint(endpoint_id.clone())
-                .await
-                .ok()
-                .flatten()
-                .map(|(name, alias)| (name, alias.unwrap_or_default()))
-                .unwrap_or_else(|| ("未注册".to_owned(), String::new()));
+            let (hostname, alias) = self.identity_of(&endpoint_id).await;
             warn!(
                 peer_ip,
                 hostname,
                 alias,
                 endpoint_id,
-                token_len = provided.len(),
+                token_len = provided_len,
                 "中继连接鉴权被拒（token_len 0=未带密钥）"
             );
             Access::Deny {
                 reason: Some("missing or invalid access key".to_owned()),
             }
         }
+    }
+
+    fn on_disconnect(&self, endpoint_id: EndpointId, connection_id: ConnectionId) {
+        let peer_ip = self
+            .peers
+            .lock()
+            .ok()
+            .and_then(|mut peers| peers.remove(&connection_id))
+            .unwrap_or_else(|| "unknown".to_owned());
+        let store = self.store.clone();
+        // 同步回调不能阻塞运行时，反查主机名放后台任务。
+        tokio::spawn(async move {
+            let endpoint_id = endpoint_id.to_string();
+            let (hostname, alias) = store
+                .find_device_identity_by_endpoint(endpoint_id.clone())
+                .await
+                .ok()
+                .flatten()
+                .map(|(name, alias)| (name, alias.unwrap_or_default()))
+                .unwrap_or_else(|| ("未注册".to_owned(), String::new()));
+            info!(peer_ip, hostname, alias, endpoint_id, "中继客户端断开");
+        });
     }
 }

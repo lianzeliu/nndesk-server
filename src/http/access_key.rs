@@ -17,7 +17,16 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use crate::{error::ServerError, http::AppState, security::constant_time_eq};
+use std::net::SocketAddr;
+
+use axum::extract::ConnectInfo;
+use tracing::warn;
+
+use crate::{
+    error::ServerError,
+    http::{AppState, client_ip::resolve_client_ip},
+    security::constant_time_eq,
+};
 
 /// 访问密钥请求头名称。
 pub const ACCESS_KEY_HEADER: &str = "x-access-key";
@@ -46,6 +55,20 @@ pub async fn access_key_middleware(
         .map(str::trim)
         .unwrap_or_default();
     if provided.is_empty() || !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+        let peer_ip = resolve_client_ip(
+            req.extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ConnectInfo(addr)| addr.ip()),
+            req.headers(),
+            &state.config.trusted_proxies,
+        );
+        warn!(
+            peer_ip,
+            path,
+            method = %req.method(),
+            token_len = provided.len(),
+            "API 访问密钥被拒（token_len 0=未带密钥）"
+        );
         return ServerError::Forbidden("缺少或错误的 X-Access-Key 访问密钥".to_owned())
             .into_response();
     }

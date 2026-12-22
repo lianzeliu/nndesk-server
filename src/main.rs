@@ -59,8 +59,9 @@ async fn main() -> ExitCode {
 
 /// 初始化 `tracing` 结构化日志，默认输出 `info` 级别并支持 `RUST_LOG` 覆写。
 fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("nndesk_server=info,iroh_relay=warn"));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new("nndesk_server=info,iroh_relay=warn,iroh_relay::server::client=error")
+    });
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(true)

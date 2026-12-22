@@ -2073,6 +2073,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "iroh",
+ "iroh-base",
  "iroh-relay",
  "noq",
  "rcgen",

@@ -154,9 +154,10 @@ async fn proxy_upgrade_request(
         .await
         .map_err(|err| ServerError::Relay(format!("与内置中继建立 HTTP 握手失败：{err}")))?;
 
+    let peer_ip = client_ip.to_owned();
     tokio::spawn(async move {
         if let Err(err) = conn.with_upgrades().await {
-            debug!(error = %err, "同源 /relay 上游升级连接已结束");
+            debug!(peer_ip, error = %err, "同源 /relay 上游升级连接已结束");
         }
     });
 
@@ -170,17 +171,18 @@ async fn proxy_upgrade_request(
 
     if upstream_resp.status() == StatusCode::SWITCHING_PROTOCOLS {
         let server_upgrade = hyper::upgrade::on(&mut upstream_resp);
+        let peer_ip = client_ip.to_owned();
         tokio::spawn(async move {
             match tokio::try_join!(client_upgrade, server_upgrade) {
                 Ok((client_upgraded, server_upgraded)) => {
                     let mut client_io = TokioIo::new(client_upgraded);
                     let mut server_io = TokioIo::new(server_upgraded);
                     if let Err(err) = copy_bidirectional(&mut client_io, &mut server_io).await {
-                        debug!(error = %err, "同源 /relay 双向隧道关闭");
+                        debug!(peer_ip, error = %err, "同源 /relay 双向隧道关闭");
                     }
                 }
                 Err(err) => {
-                    warn!(error = %err, "同源 /relay WebSocket 升级交接失败");
+                    warn!(peer_ip, error = %err, "同源 /relay WebSocket 升级交接失败");
                 }
             }
         });
@@ -227,9 +229,10 @@ async fn proxy_http_request(
         .await
         .map_err(|err| ServerError::Relay(format!("与内置中继建立 HTTP 连接失败：{err}")))?;
 
+    let peer_ip = client_ip.to_owned();
     tokio::spawn(async move {
         if let Err(err) = conn.await {
-            debug!(error = %err, "同源 /relay 上游 HTTP 连接已关闭");
+            debug!(peer_ip, error = %err, "同源 /relay 上游 HTTP 连接已关闭");
         }
     });
 

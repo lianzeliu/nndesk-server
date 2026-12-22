@@ -81,13 +81,13 @@ async fn open_registration_login_me_logout_and_hashed_token_storage()
     assert_eq!(health["embedded_relay_enabled"], false);
     assert_eq!(health["registration_mode"], "open");
 
-    // 2) 短密码与非法用户名应被 400 拒绝。
-    let short_pwd = client
+    // 2) 空密码应被 400 拒绝（密码最少 1 位，短密码合法）。
+    let empty_pwd = client
         .post(format!("{base}/api/v1/auth/register"))
-        .json(&json!({ "username": "alice", "password": "123" }))
+        .json(&json!({ "username": "alice", "password": "" }))
         .send()
         .await?;
-    assert_eq!(short_pwd.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(empty_pwd.status(), StatusCode::BAD_REQUEST);
 
     // 3) 正常注册返回 201 并自动签发 Bearer Token。
     let reg_resp = client

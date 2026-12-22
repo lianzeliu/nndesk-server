@@ -11,6 +11,10 @@ use crate::{
     storage::{SqliteStore, map_sqlite_err, parse_rfc3339},
 };
 
+/// 设备行统一列序（与 `row_to_device` 下标一一对应），避免各查询手抄列名漂移。
+const DEVICE_COLUMNS: &str = "user_id, endpoint_id, name, alias, os, role, favorite, wol_mac, \
+    wol_broadcast, relay_url, direct_addrs_json, last_seen_at, created_at, updated_at, latency_ms";
+
 /// 账号名下按设备角色分类的统计视图。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct UserDeviceCounts {
@@ -232,6 +236,22 @@ impl SqliteStore {
                 ],
             )
             .map_err(map_sqlite_err)?;
+            // 同 endpoint 历史无主行（alias 可能挂在它上面）一并刷新，
+            // 否则账号心跳在线、按 ID 解析却显示离线/旧中继/旧延迟。
+            tx.execute(
+                "UPDATE devices
+                 SET relay_url = ?1, direct_addrs_json = ?2, last_seen_at = ?3, updated_at = ?3,
+                     latency_ms = COALESCE(?5, latency_ms)
+                 WHERE user_id IS NULL AND endpoint_id = ?4",
+                params![
+                    device.relay_url,
+                    effective_json,
+                    now_str,
+                    input.endpoint_id,
+                    input.latency_ms.map(i64::from),
+                ],
+            )
+            .map_err(map_sqlite_err)?;
             let updated = query_device_in_tx(&tx, &input.user_id, &input.endpoint_id)?
                 .ok_or_else(|| ServerError::Storage("心跳更新后回读设备失败".to_owned()))?;
             tx.commit().map_err(map_sqlite_err)?;
@@ -248,11 +268,10 @@ impl SqliteStore {
         self.with_conn(move |conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT user_id, endpoint_id, name, alias, os, role, favorite, wol_mac, wol_broadcast,
-                            relay_url, direct_addrs_json, last_seen_at, created_at, updated_at, latency_ms
+                    &format!("SELECT {DEVICE_COLUMNS}
                      FROM devices
                      WHERE user_id = ?1
-                     ORDER BY favorite DESC, last_seen_at DESC, LOWER(name) ASC, endpoint_id ASC",
+                     ORDER BY favorite DESC, last_seen_at DESC, LOWER(name) ASC, endpoint_id ASC"),
                 )
                 .map_err(map_sqlite_err)?;
             let rows = stmt
@@ -512,9 +531,8 @@ impl SqliteStore {
             };
             let record = tx
                 .query_row(
-                    "SELECT user_id, endpoint_id, name, alias, os, role, favorite, wol_mac, wol_broadcast,
-                            relay_url, direct_addrs_json, last_seen_at, created_at, updated_at, latency_ms
-                     FROM devices WHERE rowid = ?1",
+                    &format!("SELECT {DEVICE_COLUMNS}
+                     FROM devices WHERE rowid = ?1"),
                     params![rowid],
                     row_to_device,
                 )
@@ -569,9 +587,8 @@ impl SqliteStore {
             .map_err(map_sqlite_err)?;
             let record = tx
                 .query_row(
-                    "SELECT user_id, endpoint_id, name, alias, os, role, favorite, wol_mac, wol_broadcast,
-                            relay_url, direct_addrs_json, last_seen_at, created_at, updated_at, latency_ms
-                     FROM devices WHERE rowid = ?1",
+                    &format!("SELECT {DEVICE_COLUMNS}
+                     FROM devices WHERE rowid = ?1"),
                     params![rowid],
                     row_to_device,
                 )
@@ -591,10 +608,9 @@ impl SqliteStore {
     ) -> Result<Option<DeviceRecord>, ServerError> {
         self.with_conn(move |conn| {
             conn.query_row(
-                "SELECT user_id, endpoint_id, name, alias, os, role, favorite, wol_mac, wol_broadcast,
-                        relay_url, direct_addrs_json, last_seen_at, created_at, updated_at, latency_ms
+                &format!("SELECT {DEVICE_COLUMNS}
                  FROM devices
-                 WHERE lower(alias) = lower(?1)",
+                 WHERE lower(alias) = lower(?1)"),
                 params![alias],
                 row_to_device,
             )
@@ -631,24 +647,6 @@ impl SqliteStore {
         .await
     }
 
-    pub async fn find_device_by_endpoint(
-        &self,
-        endpoint_id: String,
-    ) -> Result<Option<DeviceRecord>, ServerError> {
-        self.with_conn(move |conn| {
-            conn.query_row(
-                "SELECT user_id, endpoint_id, name, alias, os, role, favorite, wol_mac, wol_broadcast,
-                        relay_url, direct_addrs_json, last_seen_at, created_at, updated_at, latency_ms
-                 FROM devices WHERE endpoint_id = ?1 ORDER BY user_id IS NULL ASC LIMIT 1",
-                params![endpoint_id],
-                row_to_device,
-            )
-            .optional()
-            .map_err(map_sqlite_err)?
-            .transpose()
-        })
-        .await
-    }
 
     /// 删除当前账号下指定设备；跨账号或不存在严格返回 `NotFound`。
     ///
@@ -748,10 +746,9 @@ fn query_device_in_tx(
     endpoint_id: &str,
 ) -> Result<Option<DeviceRecord>, ServerError> {
     tx.query_row(
-        "SELECT user_id, endpoint_id, name, alias, os, role, favorite, wol_mac, wol_broadcast,
-                relay_url, direct_addrs_json, last_seen_at, created_at, updated_at, latency_ms
+        &format!("SELECT {DEVICE_COLUMNS}
          FROM devices
-         WHERE user_id = ?1 AND endpoint_id = ?2",
+         WHERE user_id = ?1 AND endpoint_id = ?2"),
         params![user_id, endpoint_id],
         row_to_device,
     )

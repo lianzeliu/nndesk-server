@@ -158,16 +158,6 @@ impl SqliteStore {
         .await
     }
 
-    /// 按用户主键查询账号记录与名下受控主机（`role == 'host'`）数量（向后兼容统计入口）。
-    pub async fn get_user_with_device_count(
-        &self,
-        user_id: String,
-    ) -> Result<Option<(UserRecord, u64)>, ServerError> {
-        Ok(self
-            .get_user_with_device_counts(user_id)
-            .await?
-            .map(|(user, counts)| (user, counts.host_count)))
-    }
 
     /// 持久化新会话记录（数据库仅存储 Bearer Token 的 BLAKE3 摘要，绝不存明文）。
     pub async fn create_session(

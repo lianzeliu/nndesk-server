@@ -510,7 +510,12 @@ pub async fn bind_alias(
             "服务端未配置访问密钥，未启用免登录设置ID".to_owned(),
         ));
     };
-    let force = match payload.force_access_key.as_deref() {
+    let force = match payload
+        .force_access_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+    {
         None => false,
         Some(code) => {
             if !constant_time_eq(code.trim().as_bytes(), expected.as_bytes()) {
@@ -633,27 +638,3 @@ pub async fn resolve_alias(
     }))
 }
 
-/// `GET /api/v1/resolve-endpoint/{endpoint_id}`：按 endpoint 反查当前 alias，
-/// 供已保存设备在对方改 ID 后自动同步新 ID（旧 alias 已解析不到）。
-pub async fn resolve_endpoint(
-    State(state): State<AppState>,
-    Path(raw_endpoint_id): Path<String>,
-) -> Result<Json<ResolveAliasResponse>, ServerError> {
-    let endpoint_id = EndpointIdStr::parse(&raw_endpoint_id)?;
-    let now = Utc::now();
-    let record = state
-        .store
-        .find_device_by_endpoint(endpoint_id.as_str().to_owned())
-        .await?
-        .ok_or_else(|| ServerError::NotFound("设备未注册".to_owned()))?;
-    let online = record.is_online(now, state.config.heartbeat_ttl);
-    Ok(Json(ResolveAliasResponse {
-        endpoint_id: record.endpoint_id,
-        name: record.name,
-        alias: record.alias.unwrap_or_default(),
-        os: record.os,
-        online,
-        relay_url: record.relay_url,
-        latency_ms: if online { record.latency_ms } else { None },
-    }))
-}

@@ -89,6 +89,7 @@ impl RunningServer {
         let relay = EmbeddedRelay::start_with_shared_cert_state(
             &config,
             Arc::clone(&shared_qad_cert_state),
+            store.clone(),
         )
         .await?;
         let relay_addr = relay.bound_addr();

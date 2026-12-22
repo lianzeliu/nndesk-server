@@ -26,6 +26,7 @@ use crate::{
     error::ServerError,
     relay_tls::{QadCertRotator, QadHealthCert, load_or_generate_qad_tls},
     security::constant_time_eq,
+    storage::SqliteStore,
 };
 
 const RELAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -42,15 +43,20 @@ pub struct EmbeddedRelay {
 
 impl EmbeddedRelay {
     /// 根据服务端配置启动内置 `iroh-relay`（及可选 QUIC QAD）服务，或在禁用模式下仅保留外部通告地址。
-    pub async fn start(config: &ServerConfig) -> Result<Self, ServerError> {
+    pub async fn start(
+        config: &ServerConfig,
+        store: SqliteStore,
+    ) -> Result<Self, ServerError> {
         let health_cert = Arc::new(RwLock::new(QadHealthCert::default()));
-        Self::start_with_shared_cert_state(config, health_cert).await
+        Self::start_with_shared_cert_state(config, health_cert, store).await
     }
 
     /// 使用与 `AppState` 共享的证书状态启动内置中继，使 PEM 与 SAN 覆盖集合热轮换时原子同步至健康检查。
+    /// `store` 仅用于中继鉴权被拒日志按 endpoint 反查来源机主机名。
     pub async fn start_with_shared_cert_state(
         config: &ServerConfig,
         health_cert: Arc<RwLock<QadHealthCert>>,
+        store: SqliteStore,
     ) -> Result<Self, ServerError> {
         let normalized_public_url = config
             .public_relay_url
@@ -79,6 +85,7 @@ impl EmbeddedRelay {
             // 防止陌生人白嫖自建中继带宽或借中继探测在线设备。
             relay_cfg.access = Arc::new(AccessKeyControl {
                 access_key: access_key.to_owned(),
+                store,
             });
             info!("内置 Iroh Relay 已启用访问密钥鉴权（auth_token）");
         }
@@ -244,9 +251,16 @@ fn normalize_local_connect_addr(addr: SocketAddr) -> SocketAddr {
 }
 
 /// 基于服务端访问密钥的中继接入控制：仅放行 `auth_token` 与密钥一致的客户端。
-#[derive(Debug)]
 struct AccessKeyControl {
     access_key: String,
+    /// 仅用于被拒日志按 endpoint 反查来源机主机名，不参与鉴权判定。
+    store: SqliteStore,
+}
+
+impl std::fmt::Debug for AccessKeyControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccessKeyControl").finish_non_exhaustive()
+    }
 }
 
 impl AccessControl for AccessKeyControl {
@@ -257,7 +271,32 @@ impl AccessControl for AccessKeyControl {
         {
             Access::Allow
         } else {
-            warn!(token_len = provided.len(), "中继连接鉴权被拒（0=未带密钥）");
+            // 来源 IP：经主端口反代时代理已剥离伪造头并写入真实客户端 IP 的
+            // x-forwarded-for；直连中继端口无此头，记 unknown。
+            let peer_ip = request
+                .headers()
+                .get("x-forwarded-for")
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("unknown");
+            let endpoint_id = request.endpoint_id().to_string();
+            let (hostname, alias) = self
+                .store
+                .find_device_identity_by_endpoint(endpoint_id.clone())
+                .await
+                .ok()
+                .flatten()
+                .map(|(name, alias)| (name, alias.unwrap_or_default()))
+                .unwrap_or_else(|| ("未注册".to_owned(), String::new()));
+            warn!(
+                peer_ip,
+                hostname,
+                alias,
+                endpoint_id,
+                token_len = provided.len(),
+                "中继连接鉴权被拒（token_len 0=未带密钥）"
+            );
             Access::Deny {
                 reason: Some("missing or invalid access key".to_owned()),
             }

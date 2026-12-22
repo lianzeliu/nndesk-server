@@ -621,6 +621,27 @@ impl SqliteStore {
         .await
     }
 
+    /// 按 endpoint_id 反查已注册设备的 (主机名, 自定义 ID)，供中继鉴权被拒日志定位来源机；
+    /// 同 endpoint 多行时优先带 alias、最近在线的一行。未注册返回 `None`。
+    pub async fn find_device_identity_by_endpoint(
+        &self,
+        endpoint_id: String,
+    ) -> Result<Option<(String, Option<String>)>, ServerError> {
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT name, alias FROM devices
+                 WHERE lower(endpoint_id) = lower(?1)
+                 ORDER BY (alias IS NULL) ASC, last_seen_at DESC
+                 LIMIT 1",
+                params![endpoint_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .optional()
+            .map_err(map_sqlite_err)
+        })
+        .await
+    }
+
     pub async fn list_orphan_aliases(&self) -> Result<Vec<(String, String, String)>, ServerError> {
         self.with_conn(move |conn| {
             let mut stmt = conn

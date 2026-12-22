@@ -158,7 +158,6 @@ impl SqliteStore {
         .await
     }
 
-
     /// 持久化新会话记录（数据库仅存储 Bearer Token 的 BLAKE3 摘要，绝不存明文）。
     pub async fn create_session(
         &self,

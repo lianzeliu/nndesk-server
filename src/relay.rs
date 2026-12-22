@@ -43,10 +43,7 @@ pub struct EmbeddedRelay {
 
 impl EmbeddedRelay {
     /// 根据服务端配置启动内置 `iroh-relay`（及可选 QUIC QAD）服务，或在禁用模式下仅保留外部通告地址。
-    pub async fn start(
-        config: &ServerConfig,
-        store: SqliteStore,
-    ) -> Result<Self, ServerError> {
+    pub async fn start(config: &ServerConfig, store: SqliteStore) -> Result<Self, ServerError> {
         let health_cert = Arc::new(RwLock::new(QadHealthCert::default()));
         Self::start_with_shared_cert_state(config, health_cert, store).await
     }

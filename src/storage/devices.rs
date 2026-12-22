@@ -267,12 +267,12 @@ impl SqliteStore {
     ) -> Result<Vec<DeviceRecord>, ServerError> {
         self.with_conn(move |conn| {
             let mut stmt = conn
-                .prepare(
-                    &format!("SELECT {DEVICE_COLUMNS}
+                .prepare(&format!(
+                    "SELECT {DEVICE_COLUMNS}
                      FROM devices
                      WHERE user_id = ?1
-                     ORDER BY favorite DESC, last_seen_at DESC, LOWER(name) ASC, endpoint_id ASC"),
-                )
+                     ORDER BY favorite DESC, last_seen_at DESC, LOWER(name) ASC, endpoint_id ASC"
+                ))
                 .map_err(map_sqlite_err)?;
             let rows = stmt
                 .query_map(params![user_id], row_to_device)
@@ -518,7 +518,10 @@ impl SqliteStore {
                          ) VALUES (NULL, ?1, ?2, ?3, ?4, ?5, 0, '[]', ?6, ?6, ?6)",
                         params![
                             input.endpoint_id,
-                            input.name.clone().unwrap_or_else(|| "未命名设备".to_owned()),
+                            input
+                                .name
+                                .clone()
+                                .unwrap_or_else(|| "未命名设备".to_owned()),
                             input.alias,
                             os.as_str(),
                             role.as_str(),
@@ -531,8 +534,10 @@ impl SqliteStore {
             };
             let record = tx
                 .query_row(
-                    &format!("SELECT {DEVICE_COLUMNS}
-                     FROM devices WHERE rowid = ?1"),
+                    &format!(
+                        "SELECT {DEVICE_COLUMNS}
+                     FROM devices WHERE rowid = ?1"
+                    ),
                     params![rowid],
                     row_to_device,
                 )
@@ -573,9 +578,7 @@ impl SqliteStore {
                 .optional()
                 .map_err(map_sqlite_err)?;
             let Some(rowid) = target_rowid else {
-                return Err(ServerError::NotFound(format!(
-                    "未找到设备 {endpoint_id}"
-                )));
+                return Err(ServerError::NotFound(format!("未找到设备 {endpoint_id}")));
             };
             tx.execute(
                 "UPDATE devices
@@ -587,8 +590,10 @@ impl SqliteStore {
             .map_err(map_sqlite_err)?;
             let record = tx
                 .query_row(
-                    &format!("SELECT {DEVICE_COLUMNS}
-                     FROM devices WHERE rowid = ?1"),
+                    &format!(
+                        "SELECT {DEVICE_COLUMNS}
+                     FROM devices WHERE rowid = ?1"
+                    ),
                     params![rowid],
                     row_to_device,
                 )
@@ -608,9 +613,11 @@ impl SqliteStore {
     ) -> Result<Option<DeviceRecord>, ServerError> {
         self.with_conn(move |conn| {
             conn.query_row(
-                &format!("SELECT {DEVICE_COLUMNS}
+                &format!(
+                    "SELECT {DEVICE_COLUMNS}
                  FROM devices
-                 WHERE lower(alias) = lower(?1)"),
+                 WHERE lower(alias) = lower(?1)"
+                ),
                 params![alias],
                 row_to_device,
             )
@@ -667,7 +674,6 @@ impl SqliteStore {
         })
         .await
     }
-
 
     /// 删除当前账号下指定设备；跨账号或不存在严格返回 `NotFound`。
     ///
@@ -767,9 +773,11 @@ fn query_device_in_tx(
     endpoint_id: &str,
 ) -> Result<Option<DeviceRecord>, ServerError> {
     tx.query_row(
-        &format!("SELECT {DEVICE_COLUMNS}
+        &format!(
+            "SELECT {DEVICE_COLUMNS}
          FROM devices
-         WHERE user_id = ?1 AND endpoint_id = ?2"),
+         WHERE user_id = ?1 AND endpoint_id = ?2"
+        ),
         params![user_id, endpoint_id],
         row_to_device,
     )

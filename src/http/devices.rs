@@ -637,4 +637,3 @@ pub async fn resolve_alias(
         latency_ms: if online { record.latency_ms } else { None },
     }))
 }
-

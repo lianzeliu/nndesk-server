@@ -541,7 +541,7 @@ impl SqliteStore {
                     params![rowid],
                     row_to_device,
                 )
-                .map_err(map_sqlite_err)?;
+                .map_err(map_sqlite_err)??;
             tx.commit().map_err(map_sqlite_err)?;
             Ok(record)
         })
@@ -596,7 +596,7 @@ impl SqliteStore {
                     params![rowid],
                     row_to_device,
                 )
-                .map_err(map_sqlite_err)?;
+                .map_err(map_sqlite_err)??;
             tx.commit().map_err(map_sqlite_err)?;
             Ok(record)
         })

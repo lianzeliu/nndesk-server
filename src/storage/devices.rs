@@ -93,6 +93,9 @@ pub struct PatchDeviceInput {
     pub favorite: Option<bool>,
     pub wol_mac: Option<Option<String>>,
     pub wol_broadcast: Option<Option<String>>,
+    /// 本机主板指纹哈希：账号行缺失、无主行存在时作收养证明
+    /// （与无主行指纹一致，或账号下已有同指纹设备，见 `adopt_ownerless_device`）。
+    pub machine_fingerprint: Option<String>,
 }
 
 impl SqliteStore {
@@ -238,6 +241,16 @@ impl SqliteStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
+            // 服务带 session 心跳但本机行是免登录建的无主行时，凭指纹
+            // 证明收养到当前账号，否则心跳永远 404、归属一直断着。
+            if query_device_in_tx(&tx, &input.user_id, &input.endpoint_id)?.is_none() {
+                adopt_ownerless_device(
+                    &tx,
+                    &input.user_id,
+                    &input.endpoint_id,
+                    input.machine_fingerprint.as_deref(),
+                )?;
+            }
             let Some(mut device) = query_device_in_tx(&tx, &input.user_id, &input.endpoint_id)?
             else {
                 return Err(ServerError::NotFound(format!(
@@ -349,6 +362,17 @@ impl SqliteStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
+            // 桌面改本机 ID 时 host 行可能是免登录心跳建的无主行（登录注册
+            // 的是同机 controller 身份）：凭指纹证明收养无主行到当前账号
+            // 再改，否则 PATCH 永远报「未找到当前账号下的设备」。
+            if query_device_in_tx(&tx, &user_id, &endpoint_id)?.is_none() {
+                adopt_ownerless_device(
+                    &tx,
+                    &user_id,
+                    &endpoint_id,
+                    patch.machine_fingerprint.as_deref(),
+                )?;
+            }
             let Some(mut device) = query_device_in_tx(&tx, &user_id, &endpoint_id)? else {
                 return Err(ServerError::NotFound(format!(
                     "未找到当前账号下的设备 {endpoint_id}"
@@ -444,6 +468,16 @@ impl SqliteStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
+            // 服务器验证码已由 HTTP 层校验：无主行可直接收养到当前账号
+            // （手动重设 ID 的兜底路），他人账号行仍不碰、照旧 404。
+            if query_device_in_tx(&tx, &user_id, &endpoint_id)?.is_none() {
+                tx.execute(
+                    "UPDATE devices SET user_id = ?1
+                     WHERE user_id IS NULL AND endpoint_id = ?2",
+                    params![user_id, endpoint_id],
+                )
+                .map_err(map_sqlite_err)?;
+            }
             if query_device_in_tx(&tx, &user_id, &endpoint_id)?.is_none() {
                 return Err(ServerError::NotFound(format!(
                     "未找到当前账号下的设备 {endpoint_id}"
@@ -834,6 +868,62 @@ impl SqliteStore {
         })
         .await
     }
+}
+
+/// 把同 endpoint 无主行收养到当前账号，须有指纹证明防任意抢占：
+/// 无主行指纹非空，且（请求上报指纹与之相同，或当前账号下已有同指纹
+/// 设备——同机 controller 已登录注册、host 行还是无主行的典型形态）。
+/// 无证明不收养，调用方照旧 404；强制夺取走服务器验证码路径，不在此列。
+fn adopt_ownerless_device(
+    tx: &Transaction<'_>,
+    user_id: &str,
+    endpoint_id: &str,
+    request_fingerprint: Option<&str>,
+) -> Result<bool, ServerError> {
+    let row_fingerprint: Option<Option<String>> = tx
+        .query_row(
+            "SELECT machine_fingerprint FROM devices
+             WHERE user_id IS NULL AND endpoint_id = ?1",
+            params![endpoint_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+    let Some(Some(row_fingerprint)) = row_fingerprint else {
+        return Ok(false);
+    };
+    let proven = if request_fingerprint == Some(row_fingerprint.as_str()) {
+        true
+    } else {
+        let exists: i64 = tx
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM devices
+                    WHERE user_id = ?1 AND machine_fingerprint = ?2
+                 )",
+                params![user_id, row_fingerprint],
+                |row| row.get(0),
+            )
+            .map_err(map_sqlite_err)?;
+        exists != 0
+    };
+    if !proven {
+        return Ok(false);
+    }
+    let adopted = tx
+        .execute(
+            "UPDATE devices SET user_id = ?1
+             WHERE user_id IS NULL AND endpoint_id = ?2",
+            params![user_id, endpoint_id],
+        )
+        .map_err(map_sqlite_err)?;
+    if adopted > 0 {
+        tracing::info!(
+            endpoint_id = %endpoint_id,
+            "无主设备行已凭指纹证明收养到当前账号"
+        );
+    }
+    Ok(adopted > 0)
 }
 
 /// 同主板指纹旧身份立即接管：不等旧记录离线 TTL（一个 UUID 只一台主机，

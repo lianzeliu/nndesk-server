@@ -1209,3 +1209,124 @@ async fn takeover_new_endpoint_double_rows_no_conflict() -> Result<(), Box<dyn s
     server.shutdown().await?;
     Ok(())
 }
+
+/// 回归：新身份 host 行是免登录心跳建的无主行，桌面登录注册的是同机
+/// controller，改本机 ID 时 PATCH 查不到账号行报「未找到当前账号下的
+/// 设备」。凭同机指纹证明收养无主行后 PATCH 设 666 应成功且行归账号；
+/// 无指纹证明的他人账号不能抢占收养。
+#[tokio::test]
+async fn patch_alias_adopts_ownerless_host_with_fingerprint_proof()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, Some("s3cret-key")).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+    let fp = "e".repeat(64);
+    let host_ep = "e5".repeat(16);
+    let controller_ep = "f6".repeat(16);
+
+    // host 新身份未登录：免登录心跳建无主行（带指纹）。
+    heartbeat_anonymous_with_fingerprint(&client, &base, &host_ep, &fp).await?;
+
+    // 他人账号无同指纹设备、无请求指纹：不能抢占收养，照旧 404。
+    let stranger = register_user(&client, &base, "stranger", Some("s3cret-key")).await?;
+    let resp = client
+        .patch(format!("{base}/api/v1/devices/{host_ep}"))
+        .bearer_auth(&stranger)
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "666" }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "无指纹证明不应收养");
+
+    // 本人登录：注册同机 controller（同指纹），host 行仍无主。
+    let token = register_user(&client, &base, "owner_adopt", Some("s3cret-key")).await?;
+    let resp = client
+        .post(format!("{base}/api/v1/devices/register"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({
+            "endpoint_id": controller_ep, "name": "A006", "os": "windows",
+            "role": "controller", "machine_fingerprint": fp
+        }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 桌面改本机 ID 填 666：收养无主 host 行后设 ID 成功。
+    let resp = client
+        .patch(format!("{base}/api/v1/devices/{host_ep}"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "666" }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK, "收养后 PATCH 设 ID 应成功");
+    assert_resolve_endpoint(&client, &base, "666", &host_ep).await?;
+
+    // 行已归属账号：立刻拉列表有新机带 666。
+    let list: Value = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?
+        .json()
+        .await?;
+    let devices = list["devices"].as_array().ok_or("设备列表格式错误")?;
+    assert!(
+        devices
+            .iter()
+            .any(|d| d["endpoint_id"] == host_ep.as_str() && d["alias"] == "666"),
+        "收养后列表应有新机带旧/新 ID"
+    );
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// 回归：请求带本机指纹与无主行一致也可收养；强制设 ID 凭服务器
+/// 验证码收养无主行（手动重设兜底）。
+#[tokio::test]
+async fn patch_and_force_alias_adopt_ownerless_host() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, Some("s3cret-key")).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+    let fp = "f".repeat(64);
+    let host_ep = "a7".repeat(16);
+    let host2_ep = "b8".repeat(16);
+
+    let token = register_user(&client, &base, "owner_adopt2", Some("s3cret-key")).await?;
+
+    // 请求指纹证明：账号下暂无同指纹设备，PATCH 带指纹收养。
+    heartbeat_anonymous_with_fingerprint(&client, &base, &host_ep, &fp).await?;
+    let resp = client
+        .patch(format!("{base}/api/v1/devices/{host_ep}"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "777", "machine_fingerprint": fp }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_resolve_endpoint(&client, &base, "777", &host_ep).await?;
+
+    // 强制路径：无指纹证明，凭服务器验证码收养无主行并设 ID。
+    heartbeat_anonymous_with_fingerprint(&client, &base, &host2_ep, &"1".repeat(64)).await?;
+    let resp = client
+        .post(format!("{base}/api/v1/devices/{host2_ep}/alias/force"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "888", "access_key": "s3cret-key" }))
+        .send()
+        .await?;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "验证码强制设 ID 应收养无主行"
+    );
+    assert_resolve_endpoint(&client, &base, "888", &host2_ep).await?;
+
+    server.shutdown().await?;
+    Ok(())
+}

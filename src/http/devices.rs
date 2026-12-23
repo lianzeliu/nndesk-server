@@ -116,6 +116,10 @@ pub struct PatchDeviceRequest {
     pub wol_mac: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub wol_broadcast: Option<Option<String>>,
+    /// 本机主板指纹哈希（可选）：本机 host 行还是无主行时作收养证明，
+    /// 与无主行指纹一致即可把行绑到当前账号再改 ID。
+    #[serde(default)]
+    pub machine_fingerprint: Option<String>,
 }
 
 /// 面向客户端的设备 JSON 视图，动态携带设备角色 `role` 与基于 `heartbeat_ttl` 计算的 `online` 字段。
@@ -442,6 +446,9 @@ pub async fn patch_device(
                 favorite: payload.favorite,
                 wol_mac,
                 wol_broadcast,
+                machine_fingerprint: normalize_machine_fingerprint(
+                    payload.machine_fingerprint.as_deref(),
+                ),
             },
             now,
         )

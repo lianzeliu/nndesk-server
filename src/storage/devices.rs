@@ -844,7 +844,9 @@ fn cleanup_same_fingerprint_offline(
         candidates.push(row.map_err(map_sqlite_err)?);
     }
     drop(stmt);
-    for (rowid, owner, endpoint_id, name, role, last_seen_raw, row_fingerprint, row_alias) in candidates {
+    for (rowid, owner, endpoint_id, name, role, last_seen_raw, row_fingerprint, row_alias) in
+        candidates
+    {
         let in_scope = match (user_id, owner.as_deref()) {
             (Some(uid), Some(owner)) => uid == owner,
             (_, None) => true,

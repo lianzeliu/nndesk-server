@@ -807,18 +807,22 @@ fn cleanup_same_fingerprint_offline(
     user_id: Option<&str>,
     offline_before: DateTime<Utc>,
 ) -> Result<(), ServerError> {
-    // 当前记录的 role：只清理同 role 旧记录，避免同机配对的 host/controller 互相误判。
-    let current_role: Option<String> = tx
+    // 当前记录的 role/主机名：只清理同 role 旧记录，避免同机配对的
+    // host/controller 互相误判；主机名供无指纹旧记录兜底匹配。
+    let (current_role, current_name): (Option<String>, Option<String>) = tx
         .query_row(
-            "SELECT role FROM devices WHERE endpoint_id = ?1 LIMIT 1",
+            "SELECT role, name FROM devices WHERE endpoint_id = ?1 LIMIT 1",
             params![current_endpoint_id],
-            |row| row.get(0),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
-        .ok();
+        .map(|(role, name)| (Some(role), Some(name)))
+        .unwrap_or((None, None));
     let mut stmt = tx
         .prepare(
-            "SELECT rowid, user_id, endpoint_id, name, role, last_seen_at FROM devices
-             WHERE machine_fingerprint = ?1 AND endpoint_id != ?2",
+            "SELECT rowid, user_id, endpoint_id, name, role, last_seen_at, machine_fingerprint
+             FROM devices
+             WHERE endpoint_id != ?2
+               AND (machine_fingerprint = ?1 OR machine_fingerprint IS NULL)",
         )
         .map_err(map_sqlite_err)?;
     let rows = stmt
@@ -830,6 +834,7 @@ fn cleanup_same_fingerprint_offline(
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
             ))
         })
         .map_err(map_sqlite_err)?;
@@ -838,7 +843,7 @@ fn cleanup_same_fingerprint_offline(
         candidates.push(row.map_err(map_sqlite_err)?);
     }
     drop(stmt);
-    for (rowid, owner, endpoint_id, name, role, last_seen_raw) in candidates {
+    for (rowid, owner, endpoint_id, name, role, last_seen_raw, row_fingerprint) in candidates {
         let in_scope = match (user_id, owner.as_deref()) {
             (Some(uid), Some(owner)) => uid == owner,
             (_, None) => true,
@@ -848,6 +853,16 @@ fn cleanup_same_fingerprint_offline(
             continue;
         }
         if current_role.as_deref() != Some(role.as_str()) {
+            continue;
+        }
+        // 指纹功能上线前注册的旧记录无指纹：兜底只删同账号、同主机名、同 role、
+        // 已离线的无指纹记录（下方离线判定），避免同名不同机误删。
+        let legacy_no_fingerprint = row_fingerprint.is_none();
+        if legacy_no_fingerprint
+            && !(user_id.is_some()
+                && owner.as_deref() == user_id
+                && current_name.as_deref() == Some(name.as_str()))
+        {
             continue;
         }
         let last_seen = parse_rfc3339(&last_seen_raw)?;
@@ -877,7 +892,8 @@ fn cleanup_same_fingerprint_offline(
             endpoint_id = %endpoint_id,
             name = %name,
             role = %role,
-            "已删除同主板指纹的离线旧身份记录（删配置重生成）"
+            legacy_no_fingerprint,
+            "已删除同机离线旧身份记录（删配置重生成）"
         );
     }
     Ok(())

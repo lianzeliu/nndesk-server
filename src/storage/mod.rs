@@ -1,17 +1,14 @@
 //! SQLite 账号、会话与设备归属持久化层（`rusqlite 0.43.0` bundled SQLite + WAL + 外键 + 迁移表）。
 //!
 //! 所有阻塞型数据库操作均通过 `tokio::task::spawn_blocking` 执行，避免阻塞 Tokio 异步网络线程；
-//! 设备目录 CRUD 与复合主键隔离逻辑拆分至子模块 `devices.rs`。
+//! 机器同步 CRUD 拆分至子模块 `machines.rs`。
 //!
 //! @author kongweiguang
 
-mod devices;
+mod machines;
 mod migrations;
 
-pub use devices::{
-    AnonymousHeartbeatInput, BindAliasInput, HeartbeatDeviceInput, PatchDeviceInput,
-    RegisterDeviceInput, UserDeviceCounts,
-};
+pub use machines::{EndpointUpdateInput, PatchMachineInput, ReportMachineInput, UserMachineCounts};
 
 use std::{
     fs,
@@ -131,14 +128,11 @@ impl SqliteStore {
         .await
     }
 
-    /// 按用户主键查询账号记录及受控主机（`Host`）与主控端（`Controller`）分类数量。
-    ///
-    /// 设计说明：将受控主机数与纯主控端数显式拆分统计，保证 `/api/v1/auth/me` 的 `device_count`
-    /// 与默认 `GET /api/v1/devices` 返回的受控主机列表条数严格一致，不被移动端登录节点放大。
-    pub async fn get_user_with_device_counts(
+    /// 按用户主键查询账号记录及名下机器数 / trusted 主控端数（供 `/api/v1/auth/me`）。
+    pub async fn get_user_with_machine_counts(
         &self,
         user_id: String,
-    ) -> Result<Option<(UserRecord, UserDeviceCounts)>, ServerError> {
+    ) -> Result<Option<(UserRecord, UserMachineCounts)>, ServerError> {
         self.with_conn(move |conn| {
             let Some(user) = conn
                 .query_row(
@@ -153,7 +147,7 @@ impl SqliteStore {
             else {
                 return Ok(None);
             };
-            let counts = devices::query_user_device_counts(conn, &user.id)?;
+            let counts = machines::query_user_machine_counts(conn, &user.id)?;
             Ok(Some((user, counts)))
         })
         .await

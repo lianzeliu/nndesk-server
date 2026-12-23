@@ -279,10 +279,10 @@ fn peer_ip_of(request: &ClientRequest) -> String {
 }
 
 impl AccessKeyControl {
-    /// 按 endpoint 反查已注册设备的主机名与自定义 ID，未注册返回占位。
+    /// 按 endpoint 反查已注册机器的主机名与自定义 ID，未注册返回占位。
     async fn identity_of(&self, endpoint_id: &str) -> (String, String) {
         self.store
-            .find_device_identity_by_endpoint(endpoint_id.to_owned())
+            .find_machine_identity_by_endpoint(endpoint_id.to_owned())
             .await
             .ok()
             .flatten()
@@ -329,7 +329,7 @@ impl AccessControl for AccessKeyControl {
         tokio::spawn(async move {
             let endpoint_id = endpoint_id.to_string();
             let (hostname, alias) = store
-                .find_device_identity_by_endpoint(endpoint_id.clone())
+                .find_machine_identity_by_endpoint(endpoint_id.clone())
                 .await
                 .ok()
                 .flatten()

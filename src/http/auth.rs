@@ -60,8 +60,8 @@ pub struct AuthResponse {
 
 /// `GET /api/v1/auth/me` 响应载荷。
 ///
-/// 语义约定：`device_count` 统计名下受控主机（`role == 'host'`）数量，与默认 `GET /api/v1/devices`
-/// 的 `devices` 条数一致；`controller_count` 统计名下主控端节点（`role == 'controller'`）数量。
+/// 语义约定：`device_count` 为名下机器数（与 `GET /api/v1/machines` 条数一致），
+/// `controller_count` 为名下 trusted 免密主控端数。字段名保留旧契约。
 #[derive(Debug, Serialize)]
 pub struct MeResponse {
     pub id: String,
@@ -250,14 +250,14 @@ pub async fn logout(
     Ok(Json(StatusOkResponse { status: "ok" }))
 }
 
-/// `GET /api/v1/auth/me`：返回当前登录账号信息及名下受控主机数与主控端节点数。
+/// `GET /api/v1/auth/me`：返回当前登录账号信息及名下机器数与 trusted 主控端数。
 pub async fn me(
     State(state): State<AppState>,
     auth: AuthenticatedSession,
 ) -> Result<Json<MeResponse>, ServerError> {
     let Some((user, counts)) = state
         .store
-        .get_user_with_device_counts(auth.user.id)
+        .get_user_with_machine_counts(auth.user.id)
         .await?
     else {
         return Err(ServerError::Unauthorized(
@@ -267,7 +267,7 @@ pub async fn me(
     Ok(Json(MeResponse {
         id: user.id,
         username: user.username,
-        device_count: counts.host_count,
-        controller_count: counts.controller_count,
+        device_count: counts.machine_count,
+        controller_count: counts.trusted_count,
     }))
 }

@@ -339,7 +339,7 @@ async fn direct_addrs_cleanses_fake_ip_tun_unspecified_and_multicast()
     );
     assert!(normalize_direct_addrs(&["not-a-valid-socket".to_owned()]).is_err());
 
-    // 通过完整 HTTP 设备注册接口核实落盘结果不含 Fake-IP。
+    // 通过完整 HTTP 机器 report 接口核实落盘结果不含 Fake-IP。
     let dir = TempDir::new()?;
     let server = RunningServer::start_with_password_params(
         ServerConfig {
@@ -365,9 +365,10 @@ async fn direct_addrs_cleanses_fake_ip_tun_unspecified_and_multicast()
     let token = reg["token"].as_str().ok_or("缺少 token")?;
 
     let dev_resp: Value = client
-        .post(format!("{base}/api/v1/devices/register"))
+        .post(format!("{base}/api/v1/machines/report"))
         .bearer_auth(token)
         .json(&json!({
+            "fingerprint": "fp-clash-host",
             "endpoint_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "name": "Clash-Host",
             "os": "windows",
@@ -381,7 +382,10 @@ async fn direct_addrs_cleanses_fake_ip_tun_unspecified_and_multicast()
         .await?
         .json()
         .await?;
-    assert_eq!(dev_resp["direct_addrs"], json!(["192.168.50.8:21118"]));
+    assert_eq!(
+        dev_resp["machine"]["direct_addrs"],
+        json!(["192.168.50.8:21118"])
+    );
 
     server.shutdown().await?;
     Ok(())

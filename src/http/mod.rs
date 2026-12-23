@@ -6,7 +6,7 @@ pub mod access_key;
 pub mod auth;
 pub mod client_ip;
 pub mod cors;
-pub mod devices;
+pub mod machines;
 pub mod relay_proxy;
 pub mod web_static;
 
@@ -24,7 +24,7 @@ use axum::{
     extract::{DefaultBodyLimit, FromRequestParts, State},
     http::{HeaderMap, header::AUTHORIZATION, request::Parts},
     middleware,
-    routing::{any, get, patch, post},
+    routing::{any, delete, get, patch, post, put},
 };
 use chrono::Utc;
 use serde::Serialize;
@@ -375,25 +375,22 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/auth/login", post(auth::login))
         .route("/api/v1/auth/logout", post(auth::logout))
         .route("/api/v1/auth/me", get(auth::me))
-        .route("/api/v1/devices/register", post(devices::register_device))
-        .route("/api/v1/devices/heartbeat", post(devices::heartbeat_device))
-        .route("/api/v1/devices", get(devices::list_devices))
-        .route("/api/v1/resolve/{alias}", get(devices::resolve_alias))
+        .route("/api/v1/machines/report", post(machines::report_machine))
+        .route("/api/v1/machines/endpoint", post(machines::update_endpoint))
+        .route("/api/v1/machines", get(machines::list_machines))
         .route(
-            "/api/v1/devices/{endpoint_id}",
-            patch(devices::patch_device).delete(devices::delete_device),
+            "/api/v1/machines/{fingerprint}",
+            patch(machines::patch_machine).delete(machines::delete_machine),
         )
         .route(
-            "/api/v1/devices/{endpoint_id}/alias/force",
-            post(devices::force_set_alias),
+            "/api/v1/machines/{fingerprint}/alias",
+            put(machines::set_alias),
         )
+        .route("/api/v1/resolve/{alias}", get(machines::resolve_alias))
+        .route("/api/v1/trust/report", post(machines::report_trust))
         .route(
-            "/api/v1/devices/{endpoint_id}/alias/bind",
-            post(devices::bind_alias),
-        )
-        .route(
-            "/api/v1/devices/{endpoint_id}/heartbeat",
-            post(devices::heartbeat_device_anonymous),
+            "/api/v1/trust/{endpoint_id}",
+            delete(machines::delete_trust),
         )
         .route("/web", get(web_static::redirect_web_root))
         .route(

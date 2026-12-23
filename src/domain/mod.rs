@@ -13,8 +13,6 @@ pub use rate_limiter::{
     MAX_BRUTE_FORCE_TRACKED_KEYS, MAX_REGISTER_TRACKED_IPS, RegisterRateLimiter,
 };
 
-use std::time::Duration;
-
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -35,6 +33,10 @@ pub const MAX_DIRECT_ADDRS: usize = 32;
 pub const MIN_DEVICE_ALIAS_LEN: usize = 1;
 /// 自定义 ID（alias）最大长度。
 pub const MAX_DEVICE_ALIAS_LEN: usize = 20;
+/// 机器在线判定窗口（秒）：`last_seen_at` 在此窗口内即 `online = true`（新协议固定 45 秒）。
+pub const ONLINE_WINDOW_SECS: i64 = 45;
+/// 免密信任（trusted）有效期（天）：超过未活跃的 trusted endpoint 不再下发。
+pub const TRUSTED_TTL_DAYS: i64 = 30;
 
 /// 规范化后的唯一用户名值对象（3–32 字符，小写 ASCII 字母/数字/`_`/`-`/`.`）。
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -119,7 +121,7 @@ impl EndpointIdStr {
     }
 }
 
-/// 客户端设备操作系统枚举，序列化采用全小写契约（`windows` / `macos` / `linux` / `android` / `ios`）。
+/// 机器操作系统枚举，序列化采用全小写契约（`windows` / `macos` / `linux` / `android` / `ios`）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DeviceOs {
@@ -142,23 +144,6 @@ impl DeviceOs {
         }
     }
 
-    /// 判定当前操作系统是否为纯移动端系统（`Android` / `Ios`）。
-    ///
-    /// 设计约束：移动端在 NNDesk 架构中恒为纯主控端（`accept_incoming = false`），
-    /// 不允许暴露被控主机能力，也不得进入旧版桌面端的默认受控主机目录。
-    pub const fn is_mobile(self) -> bool {
-        matches!(self, Self::Android | Self::Ios)
-    }
-
-    /// 根据操作系统推导未显式传入 `role` 时的默认设备角色：移动端默认 `Controller`，桌面端默认 `Host`。
-    pub const fn default_role(self) -> DeviceRole {
-        if self.is_mobile() {
-            DeviceRole::Controller
-        } else {
-            DeviceRole::Host
-        }
-    }
-
     /// 从数据库或文本解析操作系统类型，忽略大小写并拒绝未知值。
     pub fn parse(raw: &str) -> Result<Self, ServerError> {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -175,65 +160,6 @@ impl DeviceOs {
             )),
         }
     }
-}
-
-/// 设备在远程桌面拓扑中的显式角色枚举（序列化全小写 `host` / `controller`）。
-///
-/// 设计原因：将受控桌面主机（`Host`）与纯主控端（`Controller`，如手机/平板）在领域层显式分离，
-/// 既能让默认 `GET /api/v1/devices` 只返回 `Host` 以保护旧版桌面端不被未知移动端 OS 污染，
-/// 又能通过 `controller_endpoint_ids` 为同账号主机合成免 PIN 信任白名单。
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DeviceRole {
-    /// 可被远控的桌面主机（默认角色）。
-    #[default]
-    Host,
-    /// 纯发起远控的主控端节点（如 Android / iOS 手机或纯主控客户端）。
-    Controller,
-}
-
-impl DeviceRole {
-    /// 返回用于 SQLite 存储与 JSON 响应的小写标识。
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Host => "host",
-            Self::Controller => "controller",
-        }
-    }
-
-    /// 从数据库或请求文本解析设备角色，忽略首尾空白与大小写，拒绝未知角色。
-    pub fn parse(raw: &str) -> Result<Self, ServerError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "host" => Ok(Self::Host),
-            "controller" => Ok(Self::Controller),
-            other => Err(ServerError::invalid_input(
-                "role",
-                format!("不支持的设备角色 `{other}`，仅支持 host / controller"),
-            )),
-        }
-    }
-}
-
-/// 综合操作系统与可选请求角色解析并校验最终 `DeviceRole`。
-///
-/// 校验不变量：
-/// 1. 未传 `role` 时按 `os.default_role()` 自动推导（桌面端 `Host`，移动端 `Controller`）；
-/// 2. 严禁 `Android | Ios` 伪报 `role = "host"`，从根源阻断移动端记录混入默认受控设备簿。
-pub fn resolve_device_role(
-    os: DeviceOs,
-    requested_role: Option<DeviceRole>,
-) -> Result<DeviceRole, ServerError> {
-    let role = requested_role.unwrap_or_else(|| os.default_role());
-    if os.is_mobile() && role == DeviceRole::Host {
-        return Err(ServerError::invalid_input(
-            "role",
-            format!(
-                "移动端操作系统 `{}` 仅支持注册为 controller 角色，禁止伪报为受控 host",
-                os.as_str()
-            ),
-        ));
-    }
-    Ok(role)
 }
 
 /// 校验并规范化设备自定义 ID（alias）：1–20 位，仅允许 ASCII 字母、数字、`-` 与 `_`，
@@ -362,39 +288,55 @@ pub struct SessionRecord {
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
-/// 数据库持久化的设备记录视图，严格归属于单个 `user_id`。
+/// 数据库持久化的机器记录视图：身份是 `(user_id, fingerprint)`，
+/// `endpoint_id` 只是当前寻址（删配置重生成后变化，行与 alias 不变）。
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DeviceRecord {
+pub struct MachineRecord {
     pub user_id: String,
+    pub fingerprint: String,
     pub endpoint_id: String,
     pub name: String,
-    /// 全局唯一自定义 ID（小写规范化存储）；未设置时为 `None`。
-    pub alias: Option<String>,
     pub os: DeviceOs,
-    pub role: DeviceRole,
+    /// 全局唯一自定义 ID（小写规范化存储，存于 `aliases` 表）；未设置时为 `None`。
+    pub alias: Option<String>,
     pub favorite: bool,
     pub wol_mac: Option<String>,
     pub wol_broadcast: Option<String>,
     pub relay_url: Option<String>,
     pub direct_addrs: Vec<String>,
-    /// 设备自测到服务端的最近一次心跳往返延迟（毫秒）；旧客户端未上报时为 `None`。
+    /// 机器自测到服务端的最近一次往返延迟（毫秒）；未上报时为 `None`。
     pub latency_ms: Option<u32>,
-    /// 主板 SMBIOS UUID 指纹哈希（十六进制）；旧客户端未上报时为 `None`。
-    pub machine_fingerprint: Option<String>,
     pub last_seen_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
-impl DeviceRecord {
-    /// 根据服务端当前时刻与 `heartbeat_ttl` 判定设备是否在线。
-    pub fn is_online(&self, now: DateTime<Utc>, heartbeat_ttl: Duration) -> bool {
-        let elapsed = now.signed_duration_since(self.last_seen_at);
-        if elapsed.num_seconds() < 0 {
-            return true;
-        }
-        elapsed
-            .to_std()
-            .is_ok_and(|duration| duration <= heartbeat_ttl)
+impl MachineRecord {
+    /// `last_seen_at` 在 45 秒窗口内即在线（时钟略超前也视为在线）。
+    pub fn is_online(&self, now: DateTime<Utc>) -> bool {
+        now.signed_duration_since(self.last_seen_at).num_seconds() <= ONLINE_WINDOW_SECS
     }
+}
+
+/// 校验并规范化机器指纹（主板 SMBIOS UUID 哈希等稳定标识）：去空白、转小写，
+/// 1–128 字符，仅允许 ASCII 字母、数字、`-` 与 `_`。指纹是机器身份主键，
+/// 非法值直接拒绝，避免脏身份建行。
+pub fn normalize_fingerprint(raw: &str) -> Result<String, ServerError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(ServerError::invalid_input(
+            "fingerprint",
+            "fingerprint 长度必须在 1 到 128 个字符之间",
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(ServerError::invalid_input(
+            "fingerprint",
+            "fingerprint 仅允许 ASCII 字母、数字、'-' 与 '_'",
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
 }

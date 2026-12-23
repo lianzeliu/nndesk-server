@@ -308,17 +308,9 @@ impl AccessControl for AccessKeyControl {
             }
             Access::Allow
         } else {
-            let provided_len = request.auth_token().unwrap_or_default().trim().len();
             let endpoint_id = request.endpoint_id().to_string();
             let (hostname, alias) = self.identity_of(&endpoint_id).await;
-            warn!(
-                peer_ip,
-                hostname,
-                alias,
-                endpoint_id,
-                token_len = provided_len,
-                "中继连接鉴权被拒（token_len 0=未带密钥）"
-            );
+            warn!(peer_ip, hostname, alias, endpoint_id, "中继连接鉴权被拒");
             Access::Deny {
                 reason: Some("missing or invalid access key".to_owned()),
             }

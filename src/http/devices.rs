@@ -89,16 +89,6 @@ fn normalize_machine_fingerprint(raw: Option<&str>) -> Option<String> {
     (value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())).then_some(value)
 }
 
-/// 同指纹旧记录离线判定线：last_seen 早于此才可删（至少 90 秒或 3 倍心跳 TTL，
-/// 避免心跳抖动把还在线的同机旧身份误删；在线旧记录保留并记日志）。
-fn fingerprint_offline_before(
-    now: DateTime<Utc>,
-    heartbeat_ttl: std::time::Duration,
-) -> DateTime<Utc> {
-    let secs = (heartbeat_ttl.as_secs() * 3).max(90) as i64;
-    now - chrono::Duration::seconds(secs)
-}
-
 /// 钳制客户端上报的延迟到合理范围，防脏数据把卡片显示撑成天文数字。
 fn clamp_latency_ms(raw: Option<u32>) -> Option<u32> {
     raw.map(|v| v.min(60_000))
@@ -265,7 +255,6 @@ pub async fn register_device(
             machine_fingerprint: normalize_machine_fingerprint(
                 payload.machine_fingerprint.as_deref(),
             ),
-            offline_before: fingerprint_offline_before(now, state.config.heartbeat_ttl),
             now,
         })
         .await?;
@@ -303,7 +292,6 @@ pub async fn heartbeat_device(
             machine_fingerprint: normalize_machine_fingerprint(
                 payload.machine_fingerprint.as_deref(),
             ),
-            offline_before: fingerprint_offline_before(now, state.config.heartbeat_ttl),
             now,
         })
         .await?;
@@ -617,7 +605,6 @@ pub async fn bind_alias(
             machine_fingerprint: normalize_machine_fingerprint(
                 payload.machine_fingerprint.as_deref(),
             ),
-            offline_before: fingerprint_offline_before(now, state.config.heartbeat_ttl),
             now,
         })
         .await?;
@@ -679,7 +666,6 @@ pub async fn heartbeat_device_anonymous(
             direct_addrs: normalize_direct_addrs(&body.direct_addrs)?,
             latency_ms: clamp_latency_ms(body.latency_ms),
             machine_fingerprint: normalize_machine_fingerprint(body.machine_fingerprint.as_deref()),
-            offline_before: fingerprint_offline_before(now, state.config.heartbeat_ttl),
             now,
         })
         .await?;

@@ -40,8 +40,6 @@ pub struct RegisterDeviceInput {
     pub direct_addrs: Vec<String>,
     /// 主板指纹哈希（十六进制）；上报后清理同指纹已离线的旧身份记录。
     pub machine_fingerprint: Option<String>,
-    /// 旧记录 last_seen 早于此时刻才算离线可删（在线同指纹记录保留并记日志）。
-    pub offline_before: DateTime<Utc>,
     pub now: DateTime<Utc>,
 }
 
@@ -55,7 +53,6 @@ pub struct HeartbeatDeviceInput {
     /// 设备上一次心跳自测的往返延迟（毫秒）；`None`（旧客户端/首次）保持库中旧值。
     pub latency_ms: Option<u32>,
     pub machine_fingerprint: Option<String>,
-    pub offline_before: DateTime<Utc>,
     pub now: DateTime<Utc>,
 }
 
@@ -70,7 +67,6 @@ pub struct BindAliasInput {
     /// 强制夺取：事务内先清除其他设备上的同名 alias。
     pub force: bool,
     pub machine_fingerprint: Option<String>,
-    pub offline_before: DateTime<Utc>,
     pub now: DateTime<Utc>,
 }
 
@@ -85,7 +81,6 @@ pub struct AnonymousHeartbeatInput {
     pub direct_addrs: Vec<String>,
     pub latency_ms: Option<u32>,
     pub machine_fingerprint: Option<String>,
-    pub offline_before: DateTime<Utc>,
     pub now: DateTime<Utc>,
 }
 
@@ -214,7 +209,6 @@ impl SqliteStore {
                     fp,
                     &input.endpoint_id,
                     Some(&input.user_id),
-                    input.offline_before,
                     false,
                 )?;
             }
@@ -303,7 +297,6 @@ impl SqliteStore {
                     fp,
                     &input.endpoint_id,
                     Some(&input.user_id),
-                    input.offline_before,
                     false,
                 )?;
             }
@@ -595,14 +588,7 @@ impl SqliteStore {
                 .map_err(map_sqlite_err)?;
                 // 免登录只清理无主旧记录；账号名下旧记录须登录注册后才删，
                 // 避免仅凭指纹哈希删掉别人账号下的机器。
-                cleanup_same_fingerprint_offline(
-                    &tx,
-                    fp,
-                    &input.endpoint_id,
-                    None,
-                    input.offline_before,
-                    true,
-                )?;
+                cleanup_same_fingerprint_offline(&tx, fp, &input.endpoint_id, None, true)?;
             }
             let record = tx
                 .query_row(
@@ -689,14 +675,7 @@ impl SqliteStore {
                 .map_err(map_sqlite_err)?;
             }
             if let Some(fp) = input.machine_fingerprint.as_deref() {
-                cleanup_same_fingerprint_offline(
-                    &tx,
-                    fp,
-                    &input.endpoint_id,
-                    None,
-                    input.offline_before,
-                    true,
-                )?;
+                cleanup_same_fingerprint_offline(&tx, fp, &input.endpoint_id, None, true)?;
             }
             let record = tx
                 .query_row(
@@ -855,7 +834,6 @@ impl SqliteStore {
 }
 
 /// 清理同主板指纹的旧身份记录：只比对同 role（同机桌面 controller 与服务 host
-/// 是当前配对、都在线，互不当旧机），只删已离线（last_seen 早于 `offline_before`）的；
 /// 在线同指纹同 role 记录（虚拟机克隆相同 UUID 等）保留，警告同 endpoint 只记一次。
 /// `user_id` 为 Some 时只删该账号名下与无主记录；为 None（免登录）只删无主记录。
 fn cleanup_same_fingerprint_offline(
@@ -863,25 +841,23 @@ fn cleanup_same_fingerprint_offline(
     fingerprint: &str,
     current_endpoint_id: &str,
     user_id: Option<&str>,
-    offline_before: DateTime<Utc>,
     fingerprint_takeover: bool,
 ) -> Result<(), ServerError> {
-    // 当前记录的 role/主机名：只清理同 role 旧记录，避免同机配对的
-    // host/controller 互相误判；主机名供无指纹旧记录兜底匹配。
-    let (current_role, current_name): (Option<String>, Option<String>) = tx
+    // 当前记录的 role：只清理同 role 旧记录，避免同机配对的
+    // host/controller 互相误判。
+    let current_role: Option<String> = tx
         .query_row(
-            "SELECT role, name FROM devices WHERE endpoint_id = ?1 LIMIT 1",
+            "SELECT role FROM devices WHERE endpoint_id = ?1 LIMIT 1",
             params![current_endpoint_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| row.get(0),
         )
-        .map(|(role, name)| (Some(role), Some(name)))
-        .unwrap_or((None, None));
+        .ok();
     let mut stmt = tx
         .prepare(
-            "SELECT rowid, user_id, endpoint_id, name, role, last_seen_at, machine_fingerprint, alias
+            "SELECT rowid, user_id, endpoint_id, name, role, alias
              FROM devices
              WHERE endpoint_id != ?2
-               AND (machine_fingerprint = ?1 OR machine_fingerprint IS NULL)",
+               AND machine_fingerprint = ?1",
         )
         .map_err(map_sqlite_err)?;
     let rows = stmt
@@ -892,9 +868,7 @@ fn cleanup_same_fingerprint_offline(
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(5)?,
             ))
         })
         .map_err(map_sqlite_err)?;
@@ -903,13 +877,10 @@ fn cleanup_same_fingerprint_offline(
         candidates.push(row.map_err(map_sqlite_err)?);
     }
     drop(stmt);
-    for (rowid, owner, endpoint_id, name, role, last_seen_raw, row_fingerprint, row_alias) in
-        candidates
-    {
+    for (rowid, owner, endpoint_id, name, role, row_alias) in candidates {
         // 指纹精确匹配 + 访问密钥已鉴权（免登录心跳/绑ID）时允许接管账号行：
         // 一个 UUID 只一台主机，旧 ID 必须转给新主机，否则手机按旧 ID 连不上。
-        // 无指纹旧记录仍走下方同账号同名离线兜底，不受此放宽影响。
-        let in_scope = if fingerprint_takeover && row_fingerprint.is_some() {
+        let in_scope = if fingerprint_takeover {
             true
         } else {
             match (user_id, owner.as_deref()) {
@@ -922,40 +893,6 @@ fn cleanup_same_fingerprint_offline(
             continue;
         }
         if current_role.as_deref() != Some(role.as_str()) {
-            continue;
-        }
-        // 指纹功能上线前注册的旧记录无指纹：兜底只删同账号、同主机名、同 role、
-        // 已离线的无指纹记录（下方离线判定），避免同名不同机误删。
-        let legacy_no_fingerprint = row_fingerprint.is_none();
-        if legacy_no_fingerprint
-            && !(user_id.is_some()
-                && owner.as_deref() == user_id
-                && current_name.as_deref() == Some(name.as_str()))
-        {
-            continue;
-        }
-        let last_seen = parse_rfc3339(&last_seen_raw)?;
-        // 一个主板 UUID 只能有一台主机：指纹精确匹配的新身份注册即接管，
-        // 旧记录立即删除（ID 转给新主机），不等离线超时。
-        // 无指纹旧记录靠同名兜底，仍要求已离线，避免同名不同机误删。
-        if legacy_no_fingerprint && last_seen >= offline_before {
-            // 同 endpoint 只警告一次，避免每心跳刷屏。
-            static WARNED: std::sync::OnceLock<
-                std::sync::Mutex<std::collections::HashSet<String>>,
-            > = std::sync::OnceLock::new();
-            let warned = WARNED.get_or_init(|| std::sync::Mutex::new(Default::default()));
-            if warned
-                .lock()
-                .map(|mut set| set.insert(endpoint_id.clone()))
-                .unwrap_or(false)
-            {
-                tracing::warn!(
-                    endpoint_id = %endpoint_id,
-                    name = %name,
-                    role = %role,
-                    "同主板指纹旧记录仍在线，保留不删（可能是克隆 UUID）"
-                );
-            }
             continue;
         }
         tx.execute("DELETE FROM devices WHERE rowid = ?1", params![rowid])
@@ -983,8 +920,7 @@ fn cleanup_same_fingerprint_offline(
             endpoint_id = %endpoint_id,
             name = %name,
             role = %role,
-            legacy_no_fingerprint,
-            "已删除同机离线旧身份记录（删配置重生成）"
+            "已删除同主板指纹的旧身份记录（删配置重生成）"
         );
     }
     Ok(())

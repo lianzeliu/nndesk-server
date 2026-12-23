@@ -66,8 +66,7 @@ pub async fn access_key_middleware(
             peer_ip,
             path,
             method = %req.method(),
-            token_len = provided.len(),
-            "API 访问密钥被拒（token_len 0=未带密钥）"
+            "API 访问密钥被拒"
         );
         return ServerError::Forbidden("缺少或错误的 X-Access-Key 访问密钥".to_owned())
             .into_response();

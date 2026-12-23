@@ -557,7 +557,7 @@ async fn bind_alias_disabled_without_access_key() -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-/// 验证免登录心跳：无主行离线后心跳恢复在线、无/错密钥 403、不存在 404 不创建，
+/// 验证免登录心跳：无主行离线后心跳恢复在线、无/错密钥 403、不存在则创建无主行，
 /// 已绑账号设备同样可免登录心跳。
 #[tokio::test]
 async fn anonymous_heartbeat_restores_online() -> Result<(), Box<dyn std::error::Error>> {
@@ -618,16 +618,15 @@ async fn anonymous_heartbeat_restores_online() -> Result<(), Box<dyn std::error:
         .await?;
     assert_eq!(online["online"], true);
 
-    // 不存在的 endpoint 心跳 404，且不创建设备行（再心跳仍 404）。
+    // 不存在的 endpoint 带密钥心跳创建无主 host 行（新配置未登录也要注册接管）。
     let missing_ep = "99999999999999999999999999999999";
-    for _ in 0..2 {
-        let resp = client
-            .post(format!("{base}/api/v1/devices/{missing_ep}/heartbeat"))
-            .header("X-Access-Key", "s3cret-key")
-            .send()
-            .await?;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    }
+    let resp = client
+        .post(format!("{base}/api/v1/devices/{missing_ep}/heartbeat"))
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "name": "新主机", "os": "windows" }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
 
     // 已绑账号的设备免登录心跳同样成功，账号列表里在线。
     let token = register_user(&client, &base, "owner_a", Some("s3cret-key")).await?;
@@ -858,6 +857,68 @@ async fn delete_device_with_alias_keeps_resolvable_ownerless_row()
         .send()
         .await?;
     assert_eq!(del_plain_again.status(), StatusCode::NOT_FOUND);
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// 回归：删配置重生成新主机未登录账号，免登录心跳带指纹接管旧主机，
+/// 旧自定义 ID 转给新 endpoint，手机按旧 ID 解析到新机。
+#[tokio::test]
+async fn anonymous_heartbeat_takeover_transfers_alias() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, Some("s3cret-key")).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+    let fp = "a".repeat(64);
+    let old_ep = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let new_ep = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    // 旧主机：账号注册带指纹 + 绑自定义 ID。
+    let token = register_user(&client, &base, "owner_b", Some("s3cret-key")).await?;
+    let resp = client
+        .post(format!("{base}/api/v1/devices/register"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({
+            "endpoint_id": old_ep, "name": "A006", "os": "windows", "role": "host",
+            "machine_fingerprint": fp
+        }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = client
+        .post(format!("{base}/api/v1/devices/{old_ep}/alias/bind"))
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "111", "name": "A006", "os": "windows" }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 新主机删配置重生成：未登录，免登录心跳带同指纹。
+    let resp = client
+        .post(format!("{base}/api/v1/devices/{new_ep}/heartbeat"))
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({
+            "name": "A006", "os": "windows",
+            "relay_url": "http://zeliu.goip.de:21116",
+            "direct_addrs": ["192.168.1.238:12345"],
+            "machine_fingerprint": fp
+        }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 按旧 ID 解析必须拿到新 endpoint 且在线。
+    let resolved: Value = client
+        .get(format!("{base}/api/v1/resolve/111"))
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(resolved["endpoint_id"], new_ep);
+    assert_eq!(resolved["online"], true);
 
     server.shutdown().await?;
     Ok(())

@@ -20,7 +20,10 @@ use crate::{
     error::ServerError,
     http::{AppState, AuthenticatedSession, ClientIp, auth::StatusOkResponse},
     security::constant_time_eq,
-    storage::{BindAliasInput, HeartbeatDeviceInput, PatchDeviceInput, RegisterDeviceInput},
+    storage::{
+        AnonymousHeartbeatInput, BindAliasInput, HeartbeatDeviceInput, PatchDeviceInput,
+        RegisterDeviceInput,
+    },
 };
 
 /// 绑定或更新本机设备的请求载荷（`os` 与 `role` 在领域层统一解析以输出结构化 `400 invalid_input`）。
@@ -65,6 +68,14 @@ pub struct HeartbeatRequest {
 /// 新客户端额外带上一次心跳自测的 `latency_ms`；无 body/字段缺失均兼容。
 #[derive(Debug, Default, Deserialize)]
 pub struct AnonymousHeartbeatRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub os: Option<String>,
+    #[serde(default)]
+    pub relay_url: Option<String>,
+    #[serde(default)]
+    pub direct_addrs: Vec<String>,
     #[serde(default)]
     pub latency_ms: Option<u32>,
     #[serde(default)]
@@ -645,13 +656,34 @@ pub async fn heartbeat_device_anonymous(
     }
 
     let now = Utc::now();
+    let body = payload.map(|Json(body)| body).unwrap_or_default();
     let record = state
         .store
-        .heartbeat_device_anonymous(
-            endpoint_id.as_str().to_owned(),
-            clamp_latency_ms(payload.and_then(|Json(body)| body.latency_ms)),
+        .heartbeat_device_anonymous(AnonymousHeartbeatInput {
+            endpoint_id: endpoint_id.as_str().to_owned(),
+            name: body
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(normalize_device_name)
+                .transpose()?,
+            os: body
+                .os
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(DeviceOs::parse)
+                .transpose()?,
+            relay_url: normalize_optional_relay_url(body.relay_url.as_deref())?,
+            direct_addrs: normalize_direct_addrs(&body.direct_addrs)?,
+            latency_ms: clamp_latency_ms(body.latency_ms),
+            machine_fingerprint: normalize_machine_fingerprint(
+                body.machine_fingerprint.as_deref(),
+            ),
+            offline_before: fingerprint_offline_before(now, state.config.heartbeat_ttl),
             now,
-        )
+        })
         .await?;
 
     Ok(Json(to_device_view(

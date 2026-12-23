@@ -74,6 +74,21 @@ pub struct BindAliasInput {
     pub now: DateTime<Utc>,
 }
 
+/// 免登录心跳输入（访问密钥已由 HTTP 层校验）：新主机未登录账号时也要能
+/// 注册/接管，否则删配置重生成后服务端无新行、旧 ID 转不过来、手机连不上。
+#[derive(Clone, Debug)]
+pub struct AnonymousHeartbeatInput {
+    pub endpoint_id: String,
+    pub name: Option<String>,
+    pub os: Option<DeviceOs>,
+    pub relay_url: Option<String>,
+    pub direct_addrs: Vec<String>,
+    pub latency_ms: Option<u32>,
+    pub machine_fingerprint: Option<String>,
+    pub offline_before: DateTime<Utc>,
+    pub now: DateTime<Utc>,
+}
+
 /// 设备局部修改参数（仅修改显式传入的字段，未传入保持原值）。
 #[derive(Clone, Debug, Default)]
 pub struct PatchDeviceInput {
@@ -200,6 +215,7 @@ impl SqliteStore {
                     &input.endpoint_id,
                     Some(&input.user_id),
                     input.offline_before,
+                    false,
                 )?;
             }
 
@@ -288,6 +304,7 @@ impl SqliteStore {
                     &input.endpoint_id,
                     Some(&input.user_id),
                     input.offline_before,
+                    false,
                 )?;
             }
             let updated = query_device_in_tx(&tx, &input.user_id, &input.endpoint_id)?
@@ -584,6 +601,7 @@ impl SqliteStore {
                     &input.endpoint_id,
                     None,
                     input.offline_before,
+                    true,
                 )?;
             }
             let record = tx
@@ -602,52 +620,89 @@ impl SqliteStore {
         .await
     }
 
-    /// 免登录续期指定 endpoint 的在线心跳：该 endpoint 的全部设备行
-    /// （账号行与无主行）`last_seen_at` 一并刷新，避免 alias 挂在无主行、
-    /// 心跳只更新账号行时解析仍显示离线；返回时优先账号行。
-    /// 行不存在返回 `NotFound` 且不创建。调用方（HTTP 层）须已校验
-    /// 服务端配置了访问密钥且请求通过鉴权。
+    /// 免登录续期指定 endpoint 的在线心跳：全部设备行一并刷新寻址与在线态；
+    /// 无行时创建无主 host 行（新配置未登录也要注册），带指纹时接管同机旧记录
+    /// 并转移旧自定义 ID。调用方须已校验访问密钥。
     pub async fn heartbeat_device_anonymous(
         &self,
-        endpoint_id: String,
-        latency_ms: Option<u32>,
-        now: DateTime<Utc>,
+        input: AnonymousHeartbeatInput,
     ) -> Result<DeviceRecord, ServerError> {
-        let now_str = now.to_rfc3339();
+        let now_str = input.now.to_rfc3339();
+        let addrs_json = serde_json::to_string(&input.direct_addrs)
+            .map_err(|err| ServerError::Internal(format!("序列化直连地址列表失败：{err}")))?;
         self.with_conn(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
-            // 目标行：优先账号行，其次最近活跃的一行（与免登录绑定同一排序）。
-            let target_rowid: Option<i64> = tx
+            let exists: i64 = tx
                 .query_row(
-                    "SELECT rowid FROM devices
-                     WHERE endpoint_id = ?1
-                     ORDER BY (user_id IS NULL) ASC, last_seen_at DESC
-                     LIMIT 1",
-                    params![endpoint_id],
+                    "SELECT EXISTS(SELECT 1 FROM devices WHERE endpoint_id = ?1)",
+                    params![input.endpoint_id],
                     |row| row.get(0),
                 )
-                .optional()
                 .map_err(map_sqlite_err)?;
-            let Some(rowid) = target_rowid else {
-                return Err(ServerError::NotFound(format!("未找到设备 {endpoint_id}")));
-            };
-            tx.execute(
-                "UPDATE devices
-                 SET last_seen_at = ?1, updated_at = ?1,
-                     latency_ms = COALESCE(?3, latency_ms)
-                 WHERE endpoint_id = ?2",
-                params![now_str, endpoint_id, latency_ms.map(i64::from)],
-            )
-            .map_err(map_sqlite_err)?;
+            if exists == 0 {
+                let os = input.os.unwrap_or(DeviceOs::Windows);
+                let role = resolve_device_role(os, None)?;
+                tx.execute(
+                    "INSERT INTO devices (
+                        user_id, endpoint_id, name, os, role, favorite,
+                        relay_url, direct_addrs_json, last_seen_at, created_at, updated_at,
+                        latency_ms, machine_fingerprint
+                     ) VALUES (NULL, ?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?7, ?7, ?8, ?9)",
+                    params![
+                        input.endpoint_id,
+                        input.name.clone().unwrap_or_else(|| "未命名设备".to_owned()),
+                        os.as_str(),
+                        role.as_str(),
+                        input.relay_url,
+                        addrs_json,
+                        now_str,
+                        input.latency_ms.map(i64::from),
+                        input.machine_fingerprint,
+                    ],
+                )
+                .map_err(map_sqlite_err)?;
+            } else {
+                tx.execute(
+                    "UPDATE devices
+                     SET name = COALESCE(?4, name),
+                         relay_url = COALESCE(?5, relay_url),
+                         direct_addrs_json = CASE WHEN ?6 = '[]' THEN direct_addrs_json ELSE ?6 END,
+                         last_seen_at = ?1, updated_at = ?1,
+                         latency_ms = COALESCE(?3, latency_ms),
+                         machine_fingerprint = COALESCE(?7, machine_fingerprint)
+                     WHERE endpoint_id = ?2",
+                    params![
+                        now_str,
+                        input.endpoint_id,
+                        input.latency_ms.map(i64::from),
+                        input.name,
+                        input.relay_url,
+                        addrs_json,
+                        input.machine_fingerprint,
+                    ],
+                )
+                .map_err(map_sqlite_err)?;
+            }
+            if let Some(fp) = input.machine_fingerprint.as_deref() {
+                cleanup_same_fingerprint_offline(
+                    &tx,
+                    fp,
+                    &input.endpoint_id,
+                    None,
+                    input.offline_before,
+                    true,
+                )?;
+            }
             let record = tx
                 .query_row(
                     &format!(
                         "SELECT {DEVICE_COLUMNS}
-                     FROM devices WHERE rowid = ?1"
+                     FROM devices WHERE endpoint_id = ?1
+                     ORDER BY (user_id IS NULL) ASC, last_seen_at DESC LIMIT 1"
                     ),
-                    params![rowid],
+                    params![input.endpoint_id],
                     row_to_device,
                 )
                 .map_err(map_sqlite_err)??;
@@ -806,6 +861,7 @@ fn cleanup_same_fingerprint_offline(
     current_endpoint_id: &str,
     user_id: Option<&str>,
     offline_before: DateTime<Utc>,
+    fingerprint_takeover: bool,
 ) -> Result<(), ServerError> {
     // 当前记录的 role/主机名：只清理同 role 旧记录，避免同机配对的
     // host/controller 互相误判；主机名供无指纹旧记录兜底匹配。
@@ -847,10 +903,17 @@ fn cleanup_same_fingerprint_offline(
     for (rowid, owner, endpoint_id, name, role, last_seen_raw, row_fingerprint, row_alias) in
         candidates
     {
-        let in_scope = match (user_id, owner.as_deref()) {
-            (Some(uid), Some(owner)) => uid == owner,
-            (_, None) => true,
-            (None, Some(_)) => false,
+        // 指纹精确匹配 + 访问密钥已鉴权（免登录心跳/绑ID）时允许接管账号行：
+        // 一个 UUID 只一台主机，旧 ID 必须转给新主机，否则手机按旧 ID 连不上。
+        // 无指纹旧记录仍走下方同账号同名离线兜底，不受此放宽影响。
+        let in_scope = if fingerprint_takeover && row_fingerprint.is_some() {
+            true
+        } else {
+            match (user_id, owner.as_deref()) {
+                (Some(uid), Some(owner)) => uid == owner,
+                (_, None) => true,
+                (None, Some(_)) => false,
+            }
         };
         if !in_scope {
             continue;
@@ -900,10 +963,8 @@ fn cleanup_same_fingerprint_offline(
             let transferred = tx
                 .execute(
                     "UPDATE devices SET alias = ?1
-                     WHERE rowid = (SELECT rowid FROM devices
-                                    WHERE endpoint_id = ?2
-                                      AND (alias IS NULL OR alias = '')
-                                    LIMIT 1)",
+                     WHERE endpoint_id = ?2
+                       AND (alias IS NULL OR alias = '')",
                     params![alias, current_endpoint_id],
                 )
                 .map_err(map_sqlite_err)?;

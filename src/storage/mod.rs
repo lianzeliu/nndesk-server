@@ -9,7 +9,7 @@ mod devices;
 mod migrations;
 
 pub use devices::{
-    BindAliasInput, HeartbeatDeviceInput, PatchDeviceInput, RegisterDeviceInput, UserDeviceCounts,
+    AnonymousHeartbeatInput, BindAliasInput, HeartbeatDeviceInput, PatchDeviceInput, RegisterDeviceInput, UserDeviceCounts,
 };
 
 use std::{

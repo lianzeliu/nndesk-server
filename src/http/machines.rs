@@ -369,6 +369,25 @@ pub async fn set_alias(
     }))
 }
 
+/// `GET /api/v1/machines/{fingerprint}/alias` 响应：本机当前自定义 ID。
+#[derive(Debug, Serialize)]
+pub struct MachineAliasResponse {
+    pub alias: Option<String>,
+}
+
+/// `GET /api/v1/machines/{fingerprint}/alias`（仅 access-key，只读）：
+/// 按主板指纹查指向本机的自定义 ID。删配置重开未登录时桌面据此显示
+/// 老 ID（老 ID 实际还能连），与实际一致；无 ID 返回 `alias: null`。
+/// 改/清 ID 仍走 PUT + Bearer 登录鉴权，本接口不放宽。
+pub async fn get_alias(
+    State(state): State<AppState>,
+    Path(raw_fingerprint): Path<String>,
+) -> Result<Json<MachineAliasResponse>, ServerError> {
+    let fingerprint = normalize_fingerprint(&raw_fingerprint)?;
+    let alias = state.store.alias_for_fingerprint(fingerprint).await?;
+    Ok(Json(MachineAliasResponse { alias }))
+}
+
 /// `GET /api/v1/resolve/{alias}`（access-key）：按自定义 ID 解析机器寻址，
 /// 含 direct_addrs；不存在 404，格式非法 400。
 pub async fn resolve_alias(

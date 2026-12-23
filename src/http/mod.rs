@@ -384,7 +384,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/machines/{fingerprint}/alias",
-            put(machines::set_alias),
+            put(machines::set_alias).get(machines::get_alias),
         )
         .route("/api/v1/resolve/{alias}", get(machines::resolve_alias))
         .route("/api/v1/trust/report", post(machines::report_trust))

@@ -413,6 +413,24 @@ impl SqliteStore {
         .await
     }
 
+    /// 按主板指纹查指向本机的自定义 ID（不限账号）：删配置未登录时
+    /// 界面显示服务端实际 ID，避免显示未设置却老 ID 还能连。无则 `None`。
+    pub async fn alias_for_fingerprint(
+        &self,
+        fingerprint: String,
+    ) -> Result<Option<String>, ServerError> {
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT alias FROM aliases WHERE fingerprint = ?1 LIMIT 1",
+                params![fingerprint],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)
+        })
+        .await
+    }
+
     /// 按 endpoint 反查机器主机名与自定义 ID（供中继日志带 IP/主机名/ID）。
     pub async fn find_machine_identity_by_endpoint(
         &self,

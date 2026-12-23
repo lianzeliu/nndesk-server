@@ -930,3 +930,62 @@ async fn v6_database_upgrades_to_v8_dropping_devices() -> Result<(), Box<dyn std
     server.shutdown().await?;
     Ok(())
 }
+
+/// 删配置未登录查本机 ID：仅 access-key + 指纹即可读到老 alias
+/// （老 ID 还能连，界面须显示它）；无 ID 返回 null；无密钥被拒；
+/// 未登录改/清 ID 仍被拒（PUT 需 Bearer，不放宽）。
+#[tokio::test]
+async fn get_alias_by_fingerprint_without_login() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, Some(ACCESS_KEY)).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+    let ep = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let token = register_user(&client, &base, "owner_a").await?;
+    report(&client, &base, &token, "fp-a", ep, "A机", json!([])).await?;
+
+    // 未设 ID：null。
+    let body: Value = client
+        .get(format!("{base}/api/v1/machines/fp-a/alias"))
+        .header("X-Access-Key", ACCESS_KEY)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(body["alias"], Value::Null);
+
+    put_alias(&client, &base, &token, "fp-a", json!({ "alias": "666" })).await?;
+
+    // 未登录（无 Bearer）凭密钥+指纹读到 666。
+    let resp = client
+        .get(format!("{base}/api/v1/machines/fp-a/alias"))
+        .header("X-Access-Key", ACCESS_KEY)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await?;
+    assert_eq!(body["alias"], "666");
+
+    // 无访问密钥被拒。
+    let resp = client
+        .get(format!("{base}/api/v1/machines/fp-a/alias"))
+        .send()
+        .await?;
+    assert_ne!(resp.status(), StatusCode::OK, "无密钥不能查");
+
+    // 未登录清 ID 仍被拒，666 还在。
+    let resp = client
+        .put(format!("{base}/api/v1/machines/fp-a/alias"))
+        .header("X-Access-Key", ACCESS_KEY)
+        .json(&json!({ "alias": null }))
+        .send()
+        .await?;
+    assert_ne!(resp.status(), StatusCode::OK, "未登录不能清 ID");
+    assert_eq!(
+        resolve(&client, &base, "666").await?.status(),
+        StatusCode::OK
+    );
+
+    server.shutdown().await?;
+    Ok(())
+}

@@ -652,7 +652,10 @@ impl SqliteStore {
                      ) VALUES (NULL, ?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?7, ?7, ?8, ?9)",
                     params![
                         input.endpoint_id,
-                        input.name.clone().unwrap_or_else(|| "未命名设备".to_owned()),
+                        input
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| "未命名设备".to_owned()),
                         os.as_str(),
                         role.as_str(),
                         input.relay_url,

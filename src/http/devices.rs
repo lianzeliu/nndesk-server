@@ -678,9 +678,7 @@ pub async fn heartbeat_device_anonymous(
             relay_url: normalize_optional_relay_url(body.relay_url.as_deref())?,
             direct_addrs: normalize_direct_addrs(&body.direct_addrs)?,
             latency_ms: clamp_latency_ms(body.latency_ms),
-            machine_fingerprint: normalize_machine_fingerprint(
-                body.machine_fingerprint.as_deref(),
-            ),
+            machine_fingerprint: normalize_machine_fingerprint(body.machine_fingerprint.as_deref()),
             offline_before: fingerprint_offline_before(now, state.config.heartbeat_ttl),
             now,
         })

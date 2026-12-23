@@ -94,7 +94,7 @@ pub struct PatchDeviceInput {
     pub wol_mac: Option<Option<String>>,
     pub wol_broadcast: Option<Option<String>>,
     /// 本机主板指纹哈希：账号行缺失、无主行存在时作收养证明
-    /// （与无主行指纹一致，或账号下已有同指纹设备，见 `adopt_ownerless_device`）。
+    /// （与无主行指纹一致，或账号下已有同指纹设备，见 `merge_ownerless_row`）。
     pub machine_fingerprint: Option<String>,
 }
 
@@ -122,44 +122,13 @@ impl SqliteStore {
             // 免登录 bind 先建的无主行（user_id 为 NULL）在登录登记同一 endpoint 时
             // 必须合并进账号行，否则会出现账号行 alias 为空 + 无主行残留 alias 的
             // 重复行：列表看不到 ID、PATCH 改 ID 与无主行冲突、旧 ID 残留解析。
-            // 账号行不存在时直接收养无主行（改归属，alias 原样保留）；
-            // 两行都存在（历史重复）时账号行 alias 为空则继承无主行 alias 后删无主行。
-            let account_row = query_device_in_tx(&tx, &input.user_id, &input.endpoint_id)?;
-            if account_row.is_none() {
-                tx.execute(
-                    "UPDATE devices SET user_id = ?1
-                     WHERE user_id IS NULL AND endpoint_id = ?2",
-                    params![input.user_id, input.endpoint_id],
-                )
-                .map_err(map_sqlite_err)?;
-            } else {
-                let orphan_alias: Option<Option<String>> = tx
-                    .query_row(
-                        "SELECT alias FROM devices
-                         WHERE user_id IS NULL AND endpoint_id = ?1",
-                        params![input.endpoint_id],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(map_sqlite_err)?;
-                if let Some(orphan_alias) = orphan_alias {
-                    tx.execute(
-                        "DELETE FROM devices WHERE user_id IS NULL AND endpoint_id = ?1",
-                        params![input.endpoint_id],
-                    )
-                    .map_err(map_sqlite_err)?;
-                    if account_row.as_ref().is_some_and(|d| d.alias.is_none())
-                        && let Some(alias) = orphan_alias
-                    {
-                        tx.execute(
-                            "UPDATE devices SET alias = ?1
-                             WHERE user_id = ?2 AND endpoint_id = ?3",
-                            params![alias, input.user_id, input.endpoint_id],
-                        )
-                        .map_err(map_sqlite_err)?;
-                    }
-                }
-            }
+            // 登录登记本身即归属证明，账号行不存在时直接收养无主行。
+            merge_ownerless_row(
+                &tx,
+                Some(&input.user_id),
+                &input.endpoint_id,
+                OwnerlessAdopt::Trusted,
+            )?;
             let effective_name = match query_device_in_tx(&tx, &input.user_id, &input.endpoint_id)?
             {
                 Some(existing)
@@ -242,15 +211,14 @@ impl SqliteStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
             // 服务带 session 心跳但本机行是免登录建的无主行时，凭指纹
-            // 证明收养到当前账号，否则心跳永远 404、归属一直断着。
-            if query_device_in_tx(&tx, &input.user_id, &input.endpoint_id)?.is_none() {
-                adopt_ownerless_device(
-                    &tx,
-                    &input.user_id,
-                    &input.endpoint_id,
-                    input.machine_fingerprint.as_deref(),
-                )?;
-            }
+            // 证明收养到当前账号，否则心跳永远 404、归属一直断着；
+            // 账号行与无主行双行并存时同一入口事务内合并删无主行。
+            merge_ownerless_row(
+                &tx,
+                Some(&input.user_id),
+                &input.endpoint_id,
+                OwnerlessAdopt::FingerprintProof(input.machine_fingerprint.as_deref()),
+            )?;
             let Some(mut device) = query_device_in_tx(&tx, &input.user_id, &input.endpoint_id)?
             else {
                 return Err(ServerError::NotFound(format!(
@@ -282,28 +250,12 @@ impl SqliteStore {
                 ],
             )
             .map_err(map_sqlite_err)?;
-            // 同 endpoint 历史无主行（alias 可能挂在它上面）一并刷新，
-            // 否则账号心跳在线、按 ID 解析却显示离线/旧中继/旧延迟。
-            tx.execute(
-                "UPDATE devices
-                 SET relay_url = ?1, direct_addrs_json = ?2, last_seen_at = ?3, updated_at = ?3,
-                     latency_ms = COALESCE(?5, latency_ms)
-                 WHERE user_id IS NULL AND endpoint_id = ?4",
-                params![
-                    device.relay_url,
-                    effective_json,
-                    now_str,
-                    input.endpoint_id,
-                    input.latency_ms.map(i64::from),
-                ],
-            )
-            .map_err(map_sqlite_err)?;
+            // 同 endpoint 无主重复行已在入口合并删除（alias 转到账号行），
+            // 心跳只刷账号行即可，解析看到的也是同一行。
             if let Some(fp) = input.machine_fingerprint.as_deref() {
-                // 同 endpoint 无主重复行一并写指纹，否则账号行带指纹、无主行
-                // 挂 alias 的分裂状态下接管删账号行时 alias 转不过来。
                 tx.execute(
                     "UPDATE devices SET machine_fingerprint = ?1
-                     WHERE endpoint_id = ?3 AND (user_id = ?2 OR user_id IS NULL)",
+                     WHERE user_id = ?2 AND endpoint_id = ?3",
                     params![fp, input.user_id, input.endpoint_id],
                 )
                 .map_err(map_sqlite_err)?;
@@ -329,21 +281,52 @@ impl SqliteStore {
         user_id: String,
     ) -> Result<Vec<DeviceRecord>, ServerError> {
         self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT {DEVICE_COLUMNS}
-                     FROM devices
-                     WHERE user_id = ?1
-                     ORDER BY favorite DESC, last_seen_at DESC, LOWER(name) ASC, endpoint_id ASC"
-                ))
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
-            let rows = stmt
-                .query_map(params![user_id], row_to_device)
-                .map_err(map_sqlite_err)?;
-            let mut devices = Vec::new();
-            for row in rows {
-                devices.push(row.map_err(map_sqlite_err)??);
+            // 列表也是合并入口：本账号任一 endpoint 发现账号行 + 无主重复行，
+            // 事务内先合并删无主行再返回，避免 alias 挂无主行时列表看不到 ID、
+            // 双行永不合并。只合并、不收养（列表无归属证明）。
+            let duplicate_endpoints: Vec<String> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT d.endpoint_id FROM devices d
+                         JOIN devices o
+                           ON o.endpoint_id = d.endpoint_id AND o.user_id IS NULL
+                         WHERE d.user_id = ?1",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let rows = stmt
+                    .query_map(params![user_id], |row| row.get::<_, String>(0))
+                    .map_err(map_sqlite_err)?;
+                let mut endpoints = Vec::new();
+                for row in rows {
+                    endpoints.push(row.map_err(map_sqlite_err)?);
+                }
+                endpoints
+            };
+            for endpoint_id in &duplicate_endpoints {
+                merge_ownerless_row(&tx, Some(&user_id), endpoint_id, OwnerlessAdopt::Never)?;
             }
+            let devices = {
+                let mut stmt = tx
+                    .prepare(&format!(
+                        "SELECT {DEVICE_COLUMNS}
+                         FROM devices
+                         WHERE user_id = ?1
+                         ORDER BY favorite DESC, last_seen_at DESC, LOWER(name) ASC, endpoint_id ASC"
+                    ))
+                    .map_err(map_sqlite_err)?;
+                let rows = stmt
+                    .query_map(params![user_id], row_to_device)
+                    .map_err(map_sqlite_err)?;
+                let mut devices = Vec::new();
+                for row in rows {
+                    devices.push(row.map_err(map_sqlite_err)??);
+                }
+                devices
+            };
+            tx.commit().map_err(map_sqlite_err)?;
             Ok(devices)
         })
         .await
@@ -364,15 +347,14 @@ impl SqliteStore {
                 .map_err(map_sqlite_err)?;
             // 桌面改本机 ID 时 host 行可能是免登录心跳建的无主行（登录注册
             // 的是同机 controller 身份）：凭指纹证明收养无主行到当前账号
-            // 再改，否则 PATCH 永远报「未找到当前账号下的设备」。
-            if query_device_in_tx(&tx, &user_id, &endpoint_id)?.is_none() {
-                adopt_ownerless_device(
-                    &tx,
-                    &user_id,
-                    &endpoint_id,
-                    patch.machine_fingerprint.as_deref(),
-                )?;
-            }
+            // 再改，否则 PATCH 永远报「未找到当前账号下的设备」；
+            // 双行并存时先合并，否则改 ID 会与自家无主重复行 alias 冲突。
+            merge_ownerless_row(
+                &tx,
+                Some(&user_id),
+                &endpoint_id,
+                OwnerlessAdopt::FingerprintProof(patch.machine_fingerprint.as_deref()),
+            )?;
             let Some(mut device) = query_device_in_tx(&tx, &user_id, &endpoint_id)? else {
                 return Err(ServerError::NotFound(format!(
                     "未找到当前账号下的设备 {endpoint_id}"
@@ -469,15 +451,9 @@ impl SqliteStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
             // 服务器验证码已由 HTTP 层校验：无主行可直接收养到当前账号
-            // （手动重设 ID 的兜底路），他人账号行仍不碰、照旧 404。
-            if query_device_in_tx(&tx, &user_id, &endpoint_id)?.is_none() {
-                tx.execute(
-                    "UPDATE devices SET user_id = ?1
-                     WHERE user_id IS NULL AND endpoint_id = ?2",
-                    params![user_id, endpoint_id],
-                )
-                .map_err(map_sqlite_err)?;
-            }
+            // （手动重设 ID 的兜底路），双行并存时先合并删无主行；
+            // 他人账号行仍不碰、照旧 404。
+            merge_ownerless_row(&tx, Some(&user_id), &endpoint_id, OwnerlessAdopt::Trusted)?;
             if query_device_in_tx(&tx, &user_id, &endpoint_id)?.is_none() {
                 return Err(ServerError::NotFound(format!(
                     "未找到当前账号下的设备 {endpoint_id}"
@@ -531,8 +507,10 @@ impl SqliteStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
-            // 目标行：同一 endpoint 可能同时有账号行与无主行，优先账号行（归属更明确），
-            // 其次最近活跃的一行。
+            // 双行并存（账号行 + 无主行）先事务内合并删无主行，alias 只留一行；
+            // 免登录入口不知账号归属，只合并、不收养（多账号同 endpoint 时不猜）。
+            merge_ownerless_row(&tx, None, &input.endpoint_id, OwnerlessAdopt::Never)?;
+            // 目标行：优先账号行（归属更明确），其次最近活跃的一行。
             let target_rowid: Option<i64> = tx
                 .query_row(
                     "SELECT rowid FROM devices
@@ -657,6 +635,8 @@ impl SqliteStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
+            // 双行并存先合并删无主行（只合并、不收养），心跳只刷合并后的一行。
+            merge_ownerless_row(&tx, None, &input.endpoint_id, OwnerlessAdopt::Never)?;
             let exists: i64 = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM devices WHERE endpoint_id = ?1)",
@@ -738,18 +718,39 @@ impl SqliteStore {
         alias: String,
     ) -> Result<Option<DeviceRecord>, ServerError> {
         self.with_conn(move |conn| {
-            conn.query_row(
-                &format!(
-                    "SELECT {DEVICE_COLUMNS}
-                 FROM devices
-                 WHERE lower(alias) = lower(?1)"
-                ),
-                params![alias],
-                row_to_device,
-            )
-            .optional()
-            .map_err(map_sqlite_err)?
-            .transpose()
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
+            // 解析也是合并入口：命中行所在 endpoint 若账号行 + 无主行双行并存，
+            // 先事务内合并（账号行 alias 为空则继承无主行 alias 后删无主行；
+            // 账号行已有别的 alias 则以账号行为准、无主行 alias 一并消失），
+            // 再按 alias 回读，避免双行永不合并、旧 ID 残留解析。
+            let endpoint_id: Option<String> = tx
+                .query_row(
+                    "SELECT endpoint_id FROM devices WHERE lower(alias) = lower(?1)",
+                    params![alias],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            if let Some(endpoint_id) = endpoint_id {
+                merge_ownerless_row(&tx, None, &endpoint_id, OwnerlessAdopt::Never)?;
+            }
+            let record = tx
+                .query_row(
+                    &format!(
+                        "SELECT {DEVICE_COLUMNS}
+                     FROM devices
+                     WHERE lower(alias) = lower(?1)"
+                    ),
+                    params![alias],
+                    row_to_device,
+                )
+                .optional()
+                .map_err(map_sqlite_err)?
+                .transpose()?;
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(record)
         })
         .await
     }
@@ -775,19 +776,23 @@ impl SqliteStore {
         .await
     }
 
-    pub async fn list_orphan_aliases(&self) -> Result<Vec<(String, String, String)>, ServerError> {
+    /// 无主行 alias 来源（endpoint_id, 主板指纹, alias）：供列表按同 endpoint /
+    /// 同指纹继承显示，绝不按机名 + OS 匹配（同名机张冠李戴）。
+    pub async fn list_ownerless_aliases(
+        &self,
+    ) -> Result<Vec<(String, Option<String>, String)>, ServerError> {
         self.with_conn(move |conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT name, os, alias FROM devices
-                     WHERE user_id IS NULL AND alias IS NOT NULL",
+                    "SELECT endpoint_id, machine_fingerprint, alias FROM devices
+                     WHERE user_id IS NULL AND alias IS NOT NULL AND alias != ''",
                 )
                 .map_err(map_sqlite_err)?;
             let rows = stmt
                 .query_map([], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(1)?,
                         row.get::<_, String>(2)?,
                     ))
                 })
@@ -803,19 +808,28 @@ impl SqliteStore {
 
     /// 删除当前账号下指定设备；跨账号或不存在严格返回 `NotFound`。
     ///
-    /// 带自定义 ID（alias）的设备不真删，而是降级为无主行（`user_id` 置空，
-    /// 保留 alias/name/os/last_seen 等解析与连接所需字段）：客户端登出时会调本
-    /// 接口清理账号设备，若连 alias 绑定一起删，登出后自定义 ID 解析即报
-    /// 「不存在」、无法再凭 ID + 无人值守密码连接。无 alias 的设备直接真删。
+    /// 两种语义必须区分（同一 DELETE 入口，靠 `purge` 区分）：
+    /// - `purge == false`（登出清理，旧客户端默认）：带自定义 ID（alias）的设备
+    ///   不真删，而是降级为无主行（`user_id` 置空，保留 alias 等解析字段）：
+    ///   客户端登出时会调本接口清理账号设备，若连 alias 绑定一起删，登出后
+    ///   自定义 ID 解析即报「不存在」、无法再凭 ID + 无人值守密码连接。
+    ///   无 alias 的设备直接真删。
+    /// - `purge == true`（用户在 UI 主动删除）：账号行与同 endpoint 无主行
+    ///   一并真删，自定义 ID 立即不可解析，凭旧无人值守密码也连不上。
+    ///   仍须账号行存在作归属证明，纯无主行不许任意账号 purge。
     pub async fn delete_device(
         &self,
         user_id: String,
         endpoint_id: String,
+        purge: bool,
     ) -> Result<(), ServerError> {
         self.with_conn(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
+            // 双行并存先合并（只合并、不收养）：alias 只挂无主行时登出降级
+            // 也能保留 ID；purge 时合并后一并真删，不残留可解析的无主行。
+            merge_ownerless_row(&tx, Some(&user_id), &endpoint_id, OwnerlessAdopt::Never)?;
             let target: Option<(Option<String>, String, String, String)> = tx
                 .query_row(
                     "SELECT alias, name, os, role FROM devices WHERE user_id = ?1 AND endpoint_id = ?2",
@@ -830,14 +844,16 @@ impl SqliteStore {
                 )));
             };
             let has_alias = alias.as_deref().is_some_and(|a| !a.is_empty());
-            if has_alias {
-                // 同一 endpoint 若已有历史无主行（部分唯一索引只允许一条），
-                // 先删掉它再降级账号行，避免唯一索引冲突；alias 以账号行为准。
+            if purge {
+                // 用户主动删除：账号行 + 同 endpoint 无主行一并真删
+                // （合并后本无无主行，此处兜底），ID 不再可解析。
                 tx.execute(
-                    "DELETE FROM devices WHERE user_id IS NULL AND endpoint_id = ?1",
-                    params![endpoint_id],
+                    "DELETE FROM devices
+                     WHERE endpoint_id = ?2 AND (user_id = ?1 OR user_id IS NULL)",
+                    params![user_id, endpoint_id],
                 )
                 .map_err(map_sqlite_err)?;
+            } else if has_alias {
                 tx.execute(
                     "UPDATE devices SET user_id = NULL, favorite = 0
                      WHERE user_id = ?1 AND endpoint_id = ?2",
@@ -870,42 +886,158 @@ impl SqliteStore {
     }
 }
 
-/// 把同 endpoint 无主行收养到当前账号，须有指纹证明防任意抢占：
-/// 无主行指纹非空，且（请求上报指纹与之相同，或当前账号下已有同指纹
-/// 设备——同机 controller 已登录注册、host 行还是无主行的典型形态）。
-/// 无证明不收养，调用方照旧 404；强制夺取走服务器验证码路径，不在此列。
-fn adopt_ownerless_device(
+/// 无主行收养模式：账号行不存在时是否、以及凭什么把无主行改归属到当前账号。
+enum OwnerlessAdopt<'a> {
+    /// 只合并双行、不收养（列表/解析/删除/免登录入口：无归属证明或不知账号）。
+    Never,
+    /// 已有强证明（登录登记同一 endpoint、服务器验证码强制设 ID），直接收养。
+    Trusted,
+    /// 须指纹证明防任意抢占：无主行指纹非空，且（请求上报指纹与之相同，
+    /// 或当前账号下已有同指纹设备——同机 controller 已登录注册、host 行
+    /// 还是无主行的典型形态）。无证明不收养，调用方照旧 404。
+    FingerprintProof(Option<&'a str>),
+}
+
+/// 无主行单入口合并：所有入口发现同 endpoint 账号行 + 无主行双行并存时，
+/// 事务内合并为一行并删无主行，杜绝双行永不合并（alias 挂无主行列表看不到、
+/// 改 ID 与自家重复行冲突、旧 ID 残留解析、删除删不干净）。
+///
+/// - 账号行存在（`user_id` 指定时取该账号行；`None` 时仅当同 endpoint
+///   恰有一条账号行才合并，多账号同 endpoint 不猜归属）：账号行字段优先，
+///   alias/指纹/WoL 账号行为空时继承无主行，寻址与在线态取较新一行，
+///   随后删无主行。
+/// - 账号行不存在且给了 `user_id`：按 `adopt` 模式决定是否收养无主行
+///   （改归属，alias 原样保留）。
+///
+/// 返回是否发生了合并或收养。
+fn merge_ownerless_row(
     tx: &Transaction<'_>,
-    user_id: &str,
+    user_id: Option<&str>,
     endpoint_id: &str,
-    request_fingerprint: Option<&str>,
+    adopt: OwnerlessAdopt<'_>,
 ) -> Result<bool, ServerError> {
-    let row_fingerprint: Option<Option<String>> = tx
-        .query_row(
-            "SELECT machine_fingerprint FROM devices
-             WHERE user_id IS NULL AND endpoint_id = ?1",
-            params![endpoint_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(map_sqlite_err)?;
-    let Some(Some(row_fingerprint)) = row_fingerprint else {
+    let Some(ownerless) = query_ownerless_in_tx(tx, endpoint_id)? else {
         return Ok(false);
     };
-    let proven = if request_fingerprint == Some(row_fingerprint.as_str()) {
-        true
-    } else {
-        let exists: i64 = tx
-            .query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM devices
-                    WHERE user_id = ?1 AND machine_fingerprint = ?2
-                 )",
-                params![user_id, row_fingerprint],
-                |row| row.get(0),
-            )
-            .map_err(map_sqlite_err)?;
-        exists != 0
+    let account = match user_id {
+        Some(uid) => query_device_in_tx(tx, uid, endpoint_id)?,
+        None => {
+            let owners: Vec<String> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT user_id FROM devices
+                         WHERE endpoint_id = ?1 AND user_id IS NOT NULL",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let rows = stmt
+                    .query_map(params![endpoint_id], |row| row.get::<_, String>(0))
+                    .map_err(map_sqlite_err)?;
+                let mut owners = Vec::new();
+                for row in rows {
+                    owners.push(row.map_err(map_sqlite_err)?);
+                }
+                owners
+            };
+            match owners.as_slice() {
+                [only] => query_device_in_tx(tx, only, endpoint_id)?,
+                _ => None,
+            }
+        }
+    };
+
+    if let Some(account) = account {
+        let nonempty = |value: Option<String>| value.filter(|v| !v.is_empty());
+        let alias = nonempty(account.alias.clone()).or_else(|| nonempty(ownerless.alias.clone()));
+        let fingerprint = nonempty(account.machine_fingerprint.clone())
+            .or_else(|| nonempty(ownerless.machine_fingerprint.clone()));
+        let wol_mac = account
+            .wol_mac
+            .clone()
+            .or_else(|| ownerless.wol_mac.clone());
+        let wol_broadcast = account
+            .wol_broadcast
+            .clone()
+            .or_else(|| ownerless.wol_broadcast.clone());
+        let name = if is_placeholder_device_name(&account.name)
+            && !is_placeholder_device_name(&ownerless.name)
+        {
+            ownerless.name.clone()
+        } else {
+            account.name.clone()
+        };
+        // 寻址与在线态取较新一行，避免合并把刚心跳的地址/在线态倒退。
+        let fresher = if ownerless.last_seen_at > account.last_seen_at {
+            &ownerless
+        } else {
+            &account
+        };
+        let direct_addrs_json = serde_json::to_string(&fresher.direct_addrs)
+            .map_err(|err| ServerError::Internal(format!("序列化直连地址列表失败：{err}")))?;
+        // 先删无主行再写账号行：alias 唯一索引下反序会与无主行同 alias 冲突。
+        tx.execute(
+            "DELETE FROM devices WHERE user_id IS NULL AND endpoint_id = ?1",
+            params![endpoint_id],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.execute(
+            "UPDATE devices
+             SET name = ?1, alias = ?2, favorite = ?3, wol_mac = ?4, wol_broadcast = ?5,
+                 relay_url = ?6, direct_addrs_json = ?7, last_seen_at = ?8,
+                 latency_ms = ?9, machine_fingerprint = ?10
+             WHERE user_id = ?11 AND endpoint_id = ?12",
+            params![
+                name,
+                alias,
+                i64::from(account.favorite || ownerless.favorite),
+                wol_mac,
+                wol_broadcast,
+                fresher.relay_url,
+                direct_addrs_json,
+                fresher.last_seen_at.to_rfc3339(),
+                fresher.latency_ms.map(i64::from),
+                fingerprint,
+                account.user_id,
+                endpoint_id,
+            ],
+        )
+        .map_err(map_sqlite_err)?;
+        tracing::info!(
+            endpoint_id = %endpoint_id,
+            "账号行与无主重复行已合并，无主行已删除"
+        );
+        return Ok(true);
+    }
+
+    let Some(uid) = user_id else {
+        return Ok(false);
+    };
+    let proven = match adopt {
+        OwnerlessAdopt::Never => false,
+        OwnerlessAdopt::Trusted => true,
+        OwnerlessAdopt::FingerprintProof(request_fingerprint) => {
+            let Some(row_fingerprint) = ownerless
+                .machine_fingerprint
+                .as_deref()
+                .filter(|fp| !fp.is_empty())
+            else {
+                return Ok(false);
+            };
+            if request_fingerprint == Some(row_fingerprint) {
+                true
+            } else {
+                let exists: i64 = tx
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM devices
+                            WHERE user_id = ?1 AND machine_fingerprint = ?2
+                         )",
+                        params![uid, row_fingerprint],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_sqlite_err)?;
+                exists != 0
+            }
+        }
     };
     if !proven {
         return Ok(false);
@@ -914,16 +1046,35 @@ fn adopt_ownerless_device(
         .execute(
             "UPDATE devices SET user_id = ?1
              WHERE user_id IS NULL AND endpoint_id = ?2",
-            params![user_id, endpoint_id],
+            params![uid, endpoint_id],
         )
         .map_err(map_sqlite_err)?;
     if adopted > 0 {
         tracing::info!(
             endpoint_id = %endpoint_id,
-            "无主设备行已凭指纹证明收养到当前账号"
+            "无主设备行已收养到当前账号"
         );
     }
     Ok(adopted > 0)
+}
+
+/// 在事务内读取同 endpoint 的无主行（部分唯一索引保证至多一条）。
+fn query_ownerless_in_tx(
+    tx: &Transaction<'_>,
+    endpoint_id: &str,
+) -> Result<Option<DeviceRecord>, ServerError> {
+    tx.query_row(
+        &format!(
+            "SELECT {DEVICE_COLUMNS}
+         FROM devices
+         WHERE user_id IS NULL AND endpoint_id = ?1"
+        ),
+        params![endpoint_id],
+        row_to_device,
+    )
+    .optional()
+    .map_err(map_sqlite_err)?
+    .transpose()
 }
 
 /// 同主板指纹旧身份立即接管：不等旧记录离线 TTL（一个 UUID 只一台主机，

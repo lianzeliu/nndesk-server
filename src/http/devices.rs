@@ -182,30 +182,30 @@ fn to_device_view(
     }
 }
 
-/// 解析 `GET /api/v1/devices` 的可选查询参数 `include_controllers`（默认 `false`）。
+/// 解析可选布尔查询参数（默认 `false`），如 `include_controllers`、`purge`。
 ///
 /// 设计原因：直接基于 `url::form_urlencoded` 解析而非依赖额外 Extractor，确保非法布尔值统一返回
 /// 结构化 JSON `400 invalid_input`，而非纯文本拒绝响应。
-fn parse_include_controllers(raw_query: Option<&str>) -> Result<bool, ServerError> {
+fn parse_bool_query(raw_query: Option<&str>, param: &'static str) -> Result<bool, ServerError> {
     let Some(query) = raw_query else {
         return Ok(false);
     };
-    let mut include_controllers = false;
+    let mut parsed = false;
     for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
-        if key == "include_controllers" {
-            include_controllers = match value.trim().to_ascii_lowercase().as_str() {
+        if key == param {
+            parsed = match value.trim().to_ascii_lowercase().as_str() {
                 "true" | "1" => true,
                 "false" | "0" | "" => false,
                 other => {
                     return Err(ServerError::invalid_input(
-                        "include_controllers",
+                        param,
                         format!("不支持的布尔参数值 `{other}`，仅允许 true 或 false"),
                     ));
                 }
             };
         }
     }
-    Ok(include_controllers)
+    Ok(parsed)
 }
 
 /// `POST /api/v1/devices/register`：绑定或刷新当前账号下的受控主机或移动端主控节点记录。
@@ -315,39 +315,85 @@ pub async fn list_devices(
     auth: AuthenticatedSession,
     uri: Uri,
 ) -> Result<Json<DeviceListResponse>, ServerError> {
-    let include_controllers = parse_include_controllers(uri.query())?;
+    let include_controllers = parse_bool_query(uri.query(), "include_controllers")?;
     let now = Utc::now();
     let records = state.store.list_devices_for_user(auth.user.id).await?;
-    // 桌面主控端与同机被控主机成对注册（同名同 OS、不同 endpoint）：主机被删后
-    // 残留的桌面主控记录是孤儿（重装累积），不得继续进入免密白名单与计数——
-    // 即使该机桌面端仍在线心跳（主机服务未跑/主机已删）也一样，删后立即不计数。
-    // 同名同 OS 的重复主控记录（重装换 endpoint）只保留在线的；全离线时只保留
-    // 最近活跃一条，避免旧记录把计数撑大。移动端主控无主机配对，不受影响。
+    // 免密白名单（controller_endpoint_ids）只增不减是旧 endpoint 永久免 PIN
+    // 的根源，三道收敛：
+    // 1) 离线过期：最后活跃超过 30 天的主控记录不再进白名单（移动/桌面一律）；
+    // 2) 同主板指纹只留最近活跃一条（重装换 endpoint 的旧身份立即失效，
+    //    不等 30 天）；无指纹记录不按指纹去重，靠过期兜底；
+    // 3) 桌面主控与同机被控主机成对注册（同指纹，或同名同 OS、不同 endpoint）：
+    //    主机被删后残留的桌面主控是孤儿，不得进白名单与计数——即使桌面端仍
+    //    在线心跳也一样。同名同 OS 重复桌面主控只保留在线的；全离线时只保留
+    //    最近活跃一条。移动端主控无主机配对，不受配对规则影响。
+    let whitelist_cutoff = now - chrono::Duration::days(30);
     let host_keys: std::collections::HashSet<(String, &str)> = records
         .iter()
         .filter(|record| record.role == DeviceRole::Host)
         .map(|record| (record.name.to_lowercase(), record.os.as_str()))
         .collect();
-    let mut controller_endpoint_ids: Vec<String> = Vec::new();
+    let host_fingerprints: std::collections::HashSet<&str> = records
+        .iter()
+        .filter(|record| record.role == DeviceRole::Host)
+        .filter_map(|record| record.machine_fingerprint.as_deref())
+        .filter(|fp| !fp.is_empty())
+        .collect();
+    let eligible: Vec<&DeviceRecord> = records
+        .iter()
+        .filter(|record| record.role == DeviceRole::Controller)
+        .filter(|record| record.last_seen_at >= whitelist_cutoff)
+        .filter(|record| {
+            record.os.is_mobile()
+                || host_keys.contains(&(record.name.to_lowercase(), record.os.as_str()))
+                || record
+                    .machine_fingerprint
+                    .as_deref()
+                    .is_some_and(|fp| !fp.is_empty() && host_fingerprints.contains(fp))
+        })
+        .collect();
+    // 同指纹只留最近活跃一条（并列时 endpoint 字典序小者，保证结果稳定）。
+    let mut latest_by_fingerprint: std::collections::HashMap<&str, &DeviceRecord> =
+        std::collections::HashMap::new();
+    for record in &eligible {
+        if let Some(fp) = record
+            .machine_fingerprint
+            .as_deref()
+            .filter(|fp| !fp.is_empty())
+        {
+            let entry = latest_by_fingerprint.entry(fp).or_insert(record);
+            if record.last_seen_at > entry.last_seen_at
+                || (record.last_seen_at == entry.last_seen_at
+                    && record.endpoint_id < entry.endpoint_id)
+            {
+                *entry = record;
+            }
+        }
+    }
+    let mut selected: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut online_desktop_keys: std::collections::HashSet<(String, &str)> =
         std::collections::HashSet::new();
     let mut latest_offline_desktop: std::collections::HashMap<(String, &str), &DeviceRecord> =
         std::collections::HashMap::new();
-    for record in records
-        .iter()
-        .filter(|record| record.role == DeviceRole::Controller)
-    {
+    for record in &eligible {
+        if let Some(fp) = record
+            .machine_fingerprint
+            .as_deref()
+            .filter(|fp| !fp.is_empty())
+            && latest_by_fingerprint
+                .get(fp)
+                .is_some_and(|latest| latest.endpoint_id != record.endpoint_id)
+        {
+            continue;
+        }
         if record.os.is_mobile() {
-            controller_endpoint_ids.push(record.endpoint_id.clone());
+            selected.insert(record.endpoint_id.as_str());
             continue;
         }
         let key = (record.name.to_lowercase(), record.os.as_str());
-        if !host_keys.contains(&key) {
-            continue;
-        }
         if record.is_online(now, state.config.heartbeat_ttl) {
             online_desktop_keys.insert(key);
-            controller_endpoint_ids.push(record.endpoint_id.clone());
+            selected.insert(record.endpoint_id.as_str());
         } else {
             let entry = latest_offline_desktop.entry(key).or_insert(record);
             if record.last_seen_at > entry.last_seen_at {
@@ -357,37 +403,53 @@ pub async fn list_devices(
     }
     for (key, record) in latest_offline_desktop {
         if !online_desktop_keys.contains(&key) {
-            controller_endpoint_ids.push(record.endpoint_id.clone());
+            selected.insert(record.endpoint_id.as_str());
         }
     }
-    // alias 可能绑在同名同 OS 的主控/残留行上（改 ID 时身份不一致），
-    // 主机行无 alias 时继承过来，其他机同步才能看到新 ID。
-    let mut alias_by_key: std::collections::HashMap<(String, String), String> = state
-        .store
-        .list_orphan_aliases()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(name, os, alias)| ((name.to_lowercase(), os), alias))
+    // 按 records 原序输出，保证白名单顺序稳定。
+    let controller_endpoint_ids: Vec<String> = records
+        .iter()
+        .filter(|record| selected.contains(record.endpoint_id.as_str()))
+        .map(|record| record.endpoint_id.clone())
         .collect();
-    alias_by_key.extend(
-        records
-            .iter()
-            .filter(|r| r.role != DeviceRole::Host)
-            .filter_map(|r| {
-                r.alias
-                    .clone()
-                    .map(|a| ((r.name.to_lowercase(), r.os.as_str().to_owned()), a))
-            })
-            .collect::<Vec<_>>(),
+    // alias 可能绑在同机主控行/无主行上（改 ID 时身份不一致），主机行无 alias
+    // 时继承显示，其他机同步才能看到新 ID。继承只认同 endpoint 或同主板指纹，
+    // 绝不按机名 + OS 匹配——同名机（默认机名撞车）会张冠李戴显示同一 ID。
+    // 同 endpoint 无主行已在 list_devices_for_user 事务内合并，此处同 endpoint
+    // 来源仅作兜底；账号内主控行来源优先于无主行。
+    let mut alias_sources: Vec<(String, Option<String>, String)> = records
+        .iter()
+        .filter(|r| r.role != DeviceRole::Host)
+        .filter_map(|r| {
+            r.alias
+                .clone()
+                .filter(|a| !a.is_empty())
+                .map(|a| (r.endpoint_id.clone(), r.machine_fingerprint.clone(), a))
+        })
+        .collect();
+    alias_sources.extend(
+        state
+            .store
+            .list_ownerless_aliases()
+            .await
+            .unwrap_or_default(),
     );
     let devices = records
         .into_iter()
         .map(|mut record| {
-            if record.role == DeviceRole::Host && record.alias.is_none() {
-                record.alias = alias_by_key
-                    .get(&(record.name.to_lowercase(), record.os.as_str().to_owned()))
-                    .cloned();
+            if record.role == DeviceRole::Host
+                && record.alias.as_deref().is_none_or(|a| a.is_empty())
+            {
+                record.alias = alias_sources
+                    .iter()
+                    .find(|(endpoint_id, fingerprint, _)| {
+                        endpoint_id == &record.endpoint_id
+                            || fingerprint
+                                .as_deref()
+                                .filter(|fp| !fp.is_empty())
+                                .is_some_and(|fp| record.machine_fingerprint.as_deref() == Some(fp))
+                    })
+                    .map(|(_, _, alias)| alias.clone());
             }
             record
         })
@@ -685,14 +747,21 @@ pub async fn heartbeat_device_anonymous(
 }
 
 /// `DELETE /api/v1/devices/{endpoint_id}`：仅允许解绑/删除当前账号名下设备，跨账号严格 404。
-/// 带自定义 ID 的设备降级为无主行保留 alias（登出后 ID 仍可解析），无 alias 才真删。
+///
+/// 两种语义靠 `?purge=true` 区分，缺省保持旧行为兼容已发布客户端：
+/// - 缺省（登出清理）：带自定义 ID 的设备降级为无主行保留 alias，
+///   登出后 ID 仍可解析、凭无人值守密码可连；无 alias 才真删。
+/// - `?purge=true`（用户在 UI 主动删除）：账号行与同 endpoint 无主行一并
+///   真删，自定义 ID 立即不可解析。UI 删除路径须带此参数。
 pub async fn delete_device(
     State(state): State<AppState>,
     ClientIp(client_ip): ClientIp,
     auth: AuthenticatedSession,
     Path(raw_endpoint_id): Path<String>,
+    uri: Uri,
 ) -> Result<Json<StatusOkResponse>, ServerError> {
     let endpoint_id = EndpointIdStr::parse(&raw_endpoint_id)?;
+    let purge = parse_bool_query(uri.query(), "purge")?;
     let identity = state
         .store
         .find_device_identity_by_endpoint(endpoint_id.as_str().to_owned())
@@ -701,16 +770,26 @@ pub async fn delete_device(
         .flatten();
     state
         .store
-        .delete_device(auth.user.id.clone(), endpoint_id.as_str().to_owned())
+        .delete_device(auth.user.id.clone(), endpoint_id.as_str().to_owned(), purge)
         .await?;
     let (hostname, alias) = identity.unwrap_or_else(|| ("未注册".to_owned(), None));
-    info!(
-        peer_ip = %client_ip,
-        hostname = %hostname,
-        alias = alias.as_deref().unwrap_or(""),
-        username = %auth.user.username,
-        "设备已删除/解绑"
-    );
+    if purge {
+        info!(
+            peer_ip = %client_ip,
+            hostname = %hostname,
+            alias = alias.as_deref().unwrap_or(""),
+            username = %auth.user.username,
+            "设备已彻底删除（用户删除，自定义 ID 不再解析）"
+        );
+    } else {
+        info!(
+            peer_ip = %client_ip,
+            hostname = %hostname,
+            alias = alias.as_deref().unwrap_or(""),
+            username = %auth.user.username,
+            "设备已删除/解绑（登出清理，自定义 ID 保留解析）"
+        );
+    }
     Ok(Json(StatusOkResponse { status: "ok" }))
 }
 

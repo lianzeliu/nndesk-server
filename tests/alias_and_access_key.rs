@@ -1330,3 +1330,756 @@ async fn patch_and_force_alias_adopt_ownerless_host() -> Result<(), Box<dyn std:
     server.shutdown().await?;
     Ok(())
 }
+
+/// 辅助：按指定机名/OS/角色/指纹登记设备（带访问密钥头）。
+#[allow(clippy::too_many_arguments)]
+async fn register_named_device(
+    client: &Client,
+    base: &str,
+    token: &str,
+    endpoint_id: &str,
+    name: &str,
+    os: &str,
+    role: &str,
+    fingerprint: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut body = json!({
+        "endpoint_id": endpoint_id, "name": name, "os": os, "role": role
+    });
+    if let Some(fp) = fingerprint {
+        body["machine_fingerprint"] = json!(fp);
+    }
+    let resp = client
+        .post(format!("{base}/api/v1/devices/register"))
+        .bearer_auth(token)
+        .header("X-Access-Key", "s3cret-key")
+        .json(&body)
+        .send()
+        .await?;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "登记设备 {endpoint_id} 应成功"
+    );
+    Ok(())
+}
+
+/// 辅助：登录态 PATCH 设置自定义 ID。
+async fn patch_alias(
+    client: &Client,
+    base: &str,
+    token: &str,
+    endpoint_id: &str,
+    alias: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let resp = client
+        .patch(format!("{base}/api/v1/devices/{endpoint_id}"))
+        .bearer_auth(token)
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": alias }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK, "PATCH alias {alias} 应成功");
+    Ok(())
+}
+
+/// 辅助：拉取账号设备列表 JSON。
+async fn get_device_list(
+    client: &Client,
+    base: &str,
+    token: &str,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let list: Value = client
+        .get(format!("{base}/api/v1/devices?include_controllers=true"))
+        .bearer_auth(token)
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?
+        .json()
+        .await?;
+    Ok(list)
+}
+
+/// 辅助：列表中某 endpoint 的 alias（不在列表返回 None 外层）。
+fn list_alias_of<'a>(list: &'a Value, endpoint_id: &str) -> Option<&'a Value> {
+    list["devices"]
+        .as_array()?
+        .iter()
+        .find(|d| d["endpoint_id"] == endpoint_id)
+        .map(|d| &d["alias"])
+}
+
+/// 辅助：按自定义 ID 解析并返回状态码。
+async fn resolve_status(
+    client: &Client,
+    base: &str,
+    alias: &str,
+) -> Result<StatusCode, Box<dyn std::error::Error>> {
+    let resp = client
+        .get(format!("{base}/api/v1/resolve/{alias}"))
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?;
+    Ok(resp.status())
+}
+
+/// 辅助：直连测试库统计某 endpoint 的设备行数（账号行 + 无主行）。
+fn count_endpoint_rows(
+    dir: &TempDir,
+    endpoint_id: &str,
+) -> Result<i64, Box<dyn std::error::Error>> {
+    let conn = rusqlite::Connection::open(dir.path().join("nndesk-server.db"))?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM devices WHERE endpoint_id = ?1",
+        rusqlite::params![endpoint_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// 辅助：直连测试库把某 endpoint 的 last_seen_at 拨到过去（SQLite 时间修饰符）。
+fn backdate_last_seen(
+    dir: &TempDir,
+    endpoint_id: &str,
+    modifier: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let conn = rusqlite::Connection::open(dir.path().join("nndesk-server.db"))?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.execute(
+        "UPDATE devices
+         SET last_seen_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', ?2)
+         WHERE endpoint_id = ?1",
+        rusqlite::params![endpoint_id, modifier],
+    )?;
+    Ok(())
+}
+
+/// 辅助：直连测试库给某 endpoint 补写主板指纹（构造历史同指纹重复行，
+/// 正常注册路径会同指纹接管删旧行，绕不过去只能直写）。
+fn set_db_fingerprint(
+    dir: &TempDir,
+    endpoint_id: &str,
+    fingerprint: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let conn = rusqlite::Connection::open(dir.path().join("nndesk-server.db"))?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.execute(
+        "UPDATE devices SET machine_fingerprint = ?2 WHERE endpoint_id = ?1",
+        rusqlite::params![endpoint_id, fingerprint],
+    )?;
+    Ok(())
+}
+
+/// 回归（审计 1）：列表 alias 继承只认同 endpoint / 同主板指纹，
+/// 不得按机名 + OS 匹配——同名主控行/无主行的 ID 不能张冠李戴到同名主机；
+/// 同指纹主控行的 ID 仍应继承显示到同机主机行。
+#[tokio::test]
+async fn list_alias_inheritance_requires_same_endpoint_or_fingerprint()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, Some("s3cret-key")).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+    let token = register_user(&client, &base, "owner_alias_list", Some("s3cret-key")).await?;
+
+    // 同名同 OS：主机无 alias，同名主控行 alias 101、同名无主行 alias 102。
+    let host_same_name = "a1".repeat(16);
+    let ctrl_same_name = "a2".repeat(16);
+    let orphan_same_name = "a3".repeat(16);
+    register_named_device(
+        &client,
+        &base,
+        &token,
+        &host_same_name,
+        "DESKTOP-ABC",
+        "windows",
+        "host",
+        None,
+    )
+    .await?;
+    register_named_device(
+        &client,
+        &base,
+        &token,
+        &ctrl_same_name,
+        "DESKTOP-ABC",
+        "windows",
+        "controller",
+        None,
+    )
+    .await?;
+    patch_alias(&client, &base, &token, &ctrl_same_name, "101").await?;
+    let resp = client
+        .post(format!(
+            "{base}/api/v1/devices/{orphan_same_name}/alias/bind"
+        ))
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "102", "name": "DESKTOP-ABC", "os": "windows" }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 同指纹：主机无 alias，同机主控行（机名不同）alias 103。
+    let fp = "a".repeat(64);
+    let host_fp = "a4".repeat(16);
+    let ctrl_fp = "a5".repeat(16);
+    register_named_device(
+        &client,
+        &base,
+        &token,
+        &host_fp,
+        "FP-PC",
+        "windows",
+        "host",
+        Some(&fp),
+    )
+    .await?;
+    register_named_device(
+        &client,
+        &base,
+        &token,
+        &ctrl_fp,
+        "FP-PC-CTRL",
+        "windows",
+        "controller",
+        Some(&fp),
+    )
+    .await?;
+    patch_alias(&client, &base, &token, &ctrl_fp, "103").await?;
+
+    let list = get_device_list(&client, &base, &token).await?;
+    assert_eq!(
+        list_alias_of(&list, &host_same_name),
+        Some(&Value::Null),
+        "同名同 OS 的主控/无主行 ID 不得继承到同名主机"
+    );
+    assert_eq!(
+        list_alias_of(&list, &host_fp),
+        Some(&json!("103")),
+        "同主板指纹主控行的 ID 应继承显示到同机主机"
+    );
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// 回归（审计 2）：DELETE 区分登出清理与用户删除。缺省（登出清理）降级无主行、
+/// ID 仍可解析；`?purge=true`（UI 主动删除）账号行 + 无主行一并真删、ID 不可解析。
+/// purge 仍须账号归属证明，跨账号 404；非法 purge 值 400 且不删。
+#[tokio::test]
+async fn delete_purge_removes_ownerless_row_logout_delete_keeps_alias()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, Some("s3cret-key")).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+    let token = register_user(&client, &base, "owner_purge", Some("s3cret-key")).await?;
+    let stranger = register_user(&client, &base, "stranger_purge", Some("s3cret-key")).await?;
+
+    // purge：账号行 alias 201 + 无主重复行 alias 202，一并真删。
+    let ep_purge = "b1".repeat(16);
+    register_named_device(
+        &client, &base, &token, &ep_purge, "PURGE-PC", "windows", "host", None,
+    )
+    .await?;
+    patch_alias(&client, &base, &token, &ep_purge, "201").await?;
+    insert_ownerless_duplicate(&dir, &ep_purge, Some("202"))?;
+
+    let resp = client
+        .delete(format!("{base}/api/v1/devices/{ep_purge}?purge=true"))
+        .bearer_auth(&stranger)
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "跨账号 purge 必须 404"
+    );
+    assert_eq!(resolve_status(&client, &base, "201").await?, StatusCode::OK);
+
+    let resp = client
+        .delete(format!("{base}/api/v1/devices/{ep_purge}?purge=banana"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "非法 purge 值必须 400"
+    );
+    assert_eq!(resolve_status(&client, &base, "201").await?, StatusCode::OK);
+
+    let resp = client
+        .delete(format!("{base}/api/v1/devices/{ep_purge}?purge=true"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resolve_status(&client, &base, "201").await?,
+        StatusCode::NOT_FOUND,
+        "purge 后自定义 ID 不得再解析"
+    );
+    assert_eq!(
+        resolve_status(&client, &base, "202").await?,
+        StatusCode::NOT_FOUND,
+        "purge 后无主重复行 ID 不得残留解析"
+    );
+    assert_eq!(
+        count_endpoint_rows(&dir, &ep_purge)?,
+        0,
+        "purge 后不得残留行"
+    );
+    let resp = client
+        .delete(format!("{base}/api/v1/devices/{ep_purge}?purge=true"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "重复 purge 必须 404");
+
+    // 登出清理（缺省）：账号行 alias 203 + 无主重复行 204，合并后降级，
+    // 203 仍可解析、204 消失、只剩一行。
+    let ep_logout = "b2".repeat(16);
+    register_named_device(
+        &client,
+        &base,
+        &token,
+        &ep_logout,
+        "LOGOUT-PC",
+        "windows",
+        "host",
+        None,
+    )
+    .await?;
+    patch_alias(&client, &base, &token, &ep_logout, "203").await?;
+    insert_ownerless_duplicate(&dir, &ep_logout, Some("204"))?;
+    let resp = client
+        .delete(format!("{base}/api/v1/devices/{ep_logout}"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resolve_status(&client, &base, "203").await?,
+        StatusCode::OK,
+        "登出清理后自定义 ID 应仍可解析"
+    );
+    assert_eq!(
+        resolve_status(&client, &base, "204").await?,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(count_endpoint_rows(&dir, &ep_logout)?, 1);
+
+    // alias 只挂无主重复行：登出清理合并后降级保留 ID；purge 则连 ID 一并删。
+    let ep_logout_dup = "b3".repeat(16);
+    register_named_device(
+        &client,
+        &base,
+        &token,
+        &ep_logout_dup,
+        "LOGOUT-DUP-PC",
+        "windows",
+        "host",
+        None,
+    )
+    .await?;
+    insert_ownerless_duplicate(&dir, &ep_logout_dup, Some("205"))?;
+    let resp = client
+        .delete(format!("{base}/api/v1/devices/{ep_logout_dup}"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resolve_status(&client, &base, "205").await?,
+        StatusCode::OK,
+        "alias 只挂无主行时登出清理也应保留解析"
+    );
+    assert_eq!(count_endpoint_rows(&dir, &ep_logout_dup)?, 1);
+
+    let ep_purge_dup = "b4".repeat(16);
+    register_named_device(
+        &client,
+        &base,
+        &token,
+        &ep_purge_dup,
+        "PURGE-DUP-PC",
+        "windows",
+        "host",
+        None,
+    )
+    .await?;
+    insert_ownerless_duplicate(&dir, &ep_purge_dup, Some("206"))?;
+    let resp = client
+        .delete(format!("{base}/api/v1/devices/{ep_purge_dup}?purge=true"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resolve_status(&client, &base, "206").await?,
+        StatusCode::NOT_FOUND,
+        "alias 只挂无主行时 purge 也必须删干净"
+    );
+    assert_eq!(count_endpoint_rows(&dir, &ep_purge_dup)?, 0);
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// 回归（审计 3）：免密白名单不再只增不减——离线超过 30 天的主控记录过期剔除，
+/// 同主板指纹只留最近活跃一条（旧 endpoint 即使仍在线也不再免 PIN）。
+#[tokio::test]
+async fn controller_whitelist_expires_offline_and_keeps_latest_fingerprint()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, Some("s3cret-key")).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+    let token = register_user(&client, &base, "owner_whitelist", Some("s3cret-key")).await?;
+
+    let host = "c1".repeat(16);
+    register_named_device(
+        &client, &base, &token, &host, "WL-PC", "windows", "host", None,
+    )
+    .await?;
+
+    // 桌面同指纹新旧两条主控：旧条仍在在线 TTL 内（10 秒前活跃），
+    // 只因同指纹非最新被剔除。
+    let desktop_old = "c2".repeat(16);
+    let desktop_new = "c3".repeat(16);
+    let desktop_fp = "c".repeat(64);
+    register_named_device(
+        &client,
+        &base,
+        &token,
+        &desktop_old,
+        "WL-PC",
+        "windows",
+        "controller",
+        None,
+    )
+    .await?;
+    register_named_device(
+        &client,
+        &base,
+        &token,
+        &desktop_new,
+        "WL-PC",
+        "windows",
+        "controller",
+        Some(&desktop_fp),
+    )
+    .await?;
+    set_db_fingerprint(&dir, &desktop_old, &desktop_fp)?;
+    backdate_last_seen(&dir, &desktop_old, "-10 seconds")?;
+
+    // 移动同指纹新旧两条：旧条同样只因同指纹非最新被剔除。
+    let mobile_old = "c4".repeat(16);
+    let mobile_new = "c5".repeat(16);
+    let mobile_fp = "d".repeat(64);
+    register_named_device(
+        &client,
+        &base,
+        &token,
+        &mobile_old,
+        "iPhone",
+        "ios",
+        "controller",
+        None,
+    )
+    .await?;
+    register_named_device(
+        &client,
+        &base,
+        &token,
+        &mobile_new,
+        "iPhone",
+        "ios",
+        "controller",
+        Some(&mobile_fp),
+    )
+    .await?;
+    set_db_fingerprint(&dir, &mobile_old, &mobile_fp)?;
+    backdate_last_seen(&dir, &mobile_old, "-10 seconds")?;
+
+    // 离线超 30 天：移动主控与配对桌面主控（全离线本会保留最近一条）都过期。
+    let mobile_stale = "c6".repeat(16);
+    register_named_device(
+        &client,
+        &base,
+        &token,
+        &mobile_stale,
+        "Android",
+        "android",
+        "controller",
+        None,
+    )
+    .await?;
+    backdate_last_seen(&dir, &mobile_stale, "-31 days")?;
+
+    let host_old = "c8".repeat(16);
+    let desktop_stale = "c9".repeat(16);
+    register_named_device(
+        &client, &base, &token, &host_old, "OLD-PC", "windows", "host", None,
+    )
+    .await?;
+    register_named_device(
+        &client,
+        &base,
+        &token,
+        &desktop_stale,
+        "OLD-PC",
+        "windows",
+        "controller",
+        None,
+    )
+    .await?;
+    backdate_last_seen(&dir, &desktop_stale, "-31 days")?;
+
+    // 近期活跃的移动主控正常保留。
+    let mobile_recent = "ca".repeat(16);
+    register_named_device(
+        &client,
+        &base,
+        &token,
+        &mobile_recent,
+        "iPad",
+        "ios",
+        "controller",
+        None,
+    )
+    .await?;
+
+    let list = get_device_list(&client, &base, &token).await?;
+    let mut ids: Vec<&str> = list["controller_endpoint_ids"]
+        .as_array()
+        .ok_or("缺少 controller_endpoint_ids 数组")?
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    ids.sort_unstable();
+    let mut expected = vec![
+        desktop_new.as_str(),
+        mobile_new.as_str(),
+        mobile_recent.as_str(),
+    ];
+    expected.sort_unstable();
+    assert_eq!(
+        ids, expected,
+        "白名单只应留同指纹最新与 30 天内活跃的主控，旧 endpoint 不得永久免 PIN"
+    );
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// 回归（审计 12/31）：账号行 + 无主行双行并存时，任一入口（列表/PATCH/心跳/
+/// 绑 ID/免登录心跳/解析/强制设 ID/重新登记）发现即事务内合并删无主行，
+/// alias 以账号行为准、账号行为空则继承无主行，不再永不合并。
+#[tokio::test]
+async fn ownerless_duplicate_merged_at_every_entry_point() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, Some("s3cret-key")).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+    let token = register_user(&client, &base, "owner_merge", Some("s3cret-key")).await?;
+
+    // 1) 列表入口：alias 只挂无主行，列表应显示且双行合并为一行。
+    let ep_list = "d1".repeat(16);
+    register_named_device(
+        &client, &base, &token, &ep_list, "MERGE-PC", "windows", "host", None,
+    )
+    .await?;
+    insert_ownerless_duplicate(&dir, &ep_list, Some("301"))?;
+    let list = get_device_list(&client, &base, &token).await?;
+    assert_eq!(list_alias_of(&list, &ep_list), Some(&json!("301")));
+    assert_eq!(
+        count_endpoint_rows(&dir, &ep_list)?,
+        1,
+        "列表入口应合并双行"
+    );
+
+    // 2) PATCH 入口：改 ID 为无主行上已挂的 ID 不应与自家重复行冲突。
+    let ep_patch = "d2".repeat(16);
+    register_named_device(
+        &client, &base, &token, &ep_patch, "MERGE-PC", "windows", "host", None,
+    )
+    .await?;
+    insert_ownerless_duplicate(&dir, &ep_patch, Some("302"))?;
+    patch_alias(&client, &base, &token, &ep_patch, "302").await?;
+    assert_eq!(
+        count_endpoint_rows(&dir, &ep_patch)?,
+        1,
+        "PATCH 入口应合并双行"
+    );
+    assert_resolve_endpoint(&client, &base, "302", &ep_patch).await?;
+
+    // 3) 登录心跳入口：合并后心跳响应带继承的 alias。
+    let ep_heartbeat = "d3".repeat(16);
+    register_named_device(
+        &client,
+        &base,
+        &token,
+        &ep_heartbeat,
+        "MERGE-PC",
+        "windows",
+        "host",
+        None,
+    )
+    .await?;
+    insert_ownerless_duplicate(&dir, &ep_heartbeat, Some("303"))?;
+    let resp = client
+        .post(format!("{base}/api/v1/devices/heartbeat"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "endpoint_id": ep_heartbeat }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await?;
+    assert_eq!(body["alias"], "303", "心跳合并后应继承无主行 alias");
+    assert_eq!(
+        count_endpoint_rows(&dir, &ep_heartbeat)?,
+        1,
+        "心跳入口应合并双行"
+    );
+
+    // 4) 免登录绑 ID 入口：合并后新 ID 只写一行，旧无主行 ID 消失。
+    let ep_bind = "d4".repeat(16);
+    register_named_device(
+        &client, &base, &token, &ep_bind, "MERGE-PC", "windows", "host", None,
+    )
+    .await?;
+    insert_ownerless_duplicate(&dir, &ep_bind, Some("304"))?;
+    bind_alias_anonymous(&client, &base, &ep_bind, "305").await?;
+    assert_eq!(
+        count_endpoint_rows(&dir, &ep_bind)?,
+        1,
+        "绑 ID 入口应合并双行"
+    );
+    assert_resolve_endpoint(&client, &base, "305", &ep_bind).await?;
+    assert_eq!(
+        resolve_status(&client, &base, "304").await?,
+        StatusCode::NOT_FOUND
+    );
+
+    // 5) 免登录心跳入口：合并后 alias 保留在账号行。
+    let ep_anon = "d5".repeat(16);
+    register_named_device(
+        &client, &base, &token, &ep_anon, "MERGE-PC", "windows", "host", None,
+    )
+    .await?;
+    insert_ownerless_duplicate(&dir, &ep_anon, Some("306"))?;
+    let resp = client
+        .post(format!("{base}/api/v1/devices/{ep_anon}/heartbeat"))
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "name": "MERGE-PC", "os": "windows" }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        count_endpoint_rows(&dir, &ep_anon)?,
+        1,
+        "免登录心跳入口应合并双行"
+    );
+    assert_resolve_endpoint(&client, &base, "306", &ep_anon).await?;
+
+    // 6) 解析入口：账号行已有 alias 307、无主行挂 308，解析 308 应触发合并
+    // 并以账号行为准（308 消失、307 保留）。
+    let ep_resolve = "d6".repeat(16);
+    register_named_device(
+        &client,
+        &base,
+        &token,
+        &ep_resolve,
+        "MERGE-PC",
+        "windows",
+        "host",
+        None,
+    )
+    .await?;
+    patch_alias(&client, &base, &token, &ep_resolve, "307").await?;
+    insert_ownerless_duplicate(&dir, &ep_resolve, Some("308"))?;
+    assert_eq!(
+        resolve_status(&client, &base, "308").await?,
+        StatusCode::NOT_FOUND,
+        "合并后以账号行 alias 为准，无主行旧 ID 应消失"
+    );
+    assert_eq!(
+        count_endpoint_rows(&dir, &ep_resolve)?,
+        1,
+        "解析入口应合并双行"
+    );
+    assert_resolve_endpoint(&client, &base, "307", &ep_resolve).await?;
+
+    // 7) 强制设 ID 入口：合并后设新 ID，旧无主行 ID 消失。
+    let ep_force = "d7".repeat(16);
+    register_named_device(
+        &client, &base, &token, &ep_force, "MERGE-PC", "windows", "host", None,
+    )
+    .await?;
+    insert_ownerless_duplicate(&dir, &ep_force, Some("309"))?;
+    let resp = client
+        .post(format!("{base}/api/v1/devices/{ep_force}/alias/force"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": "310", "access_key": "s3cret-key" }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        count_endpoint_rows(&dir, &ep_force)?,
+        1,
+        "强制设 ID 入口应合并双行"
+    );
+    assert_resolve_endpoint(&client, &base, "310", &ep_force).await?;
+    assert_eq!(
+        resolve_status(&client, &base, "309").await?,
+        StatusCode::NOT_FOUND
+    );
+
+    // 8) 重新登记入口：合并并继承无主行 alias（既有行为回归）。
+    let ep_register = "d8".repeat(16);
+    register_named_device(
+        &client,
+        &base,
+        &token,
+        &ep_register,
+        "MERGE-PC",
+        "windows",
+        "host",
+        None,
+    )
+    .await?;
+    insert_ownerless_duplicate(&dir, &ep_register, Some("311"))?;
+    register_named_device(
+        &client,
+        &base,
+        &token,
+        &ep_register,
+        "MERGE-PC",
+        "windows",
+        "host",
+        None,
+    )
+    .await?;
+    assert_eq!(
+        count_endpoint_rows(&dir, &ep_register)?,
+        1,
+        "重新登记入口应合并双行"
+    );
+    let list = get_device_list(&client, &base, &token).await?;
+    assert_eq!(list_alias_of(&list, &ep_register), Some(&json!("311")));
+
+    server.shutdown().await?;
+    Ok(())
+}

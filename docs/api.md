@@ -344,7 +344,7 @@
 
 - `devices[*].role`：`"host"` | `"controller"`。
 - `devices[*].online`：服务端按 `now - last_seen_at <= heartbeat_ttl` 实时计算，客户端可直接展示在线/离线状态。
-- `controller_endpoint_ids`：始终返回当前登录账号下所有已注册 `role == "controller"` 节点的 `endpoint_id` 列表（不受 `online` 心跳超时影响，移动端唤醒即可秒连免 PIN；仅在该节点调用 `DELETE /api/v1/devices/{endpoint_id}` 解绑后立即移除）。旧版 JSON 客户端自动忽略该顶层未知字段，新版桌面受控端可将其与 `devices[*].endpoint_id` 合并注入 `AccessPolicy.trusted_peers`。
+- `controller_endpoint_ids`：返回当前登录账号下 `role == "controller"` 节点的 `endpoint_id` 免密白名单（不受 `online` 心跳超时影响，移动端唤醒即可秒连免 PIN；该节点调用 `DELETE /api/v1/devices/{endpoint_id}` 解绑后立即移除）。白名单不再只增不减：最后活跃超过 30 天的主控记录过期剔除，同主板指纹只保留最近活跃一条（重装换 endpoint 的旧身份不再永久免 PIN），桌面主控还须有同机 host 配对（同指纹或同名同 OS）。旧版 JSON 客户端自动忽略该顶层未知字段，新版桌面受控端可将其与 `devices[*].endpoint_id` 合并注入 `AccessPolicy.trusted_peers`。
 
 ---
 
@@ -368,7 +368,12 @@
 
 ### 4.10 `DELETE /api/v1/devices/{endpoint_id}`（需要 Bearer 鉴权）
 
-从当前账号解绑并删除指定设备（同时支持 `host` 受控主机与 `controller` 移动端主控节点）；跨账号或不存在设备严格返回 `404`。移动端退出登录或用户在管理端移除丢失手机时调用本接口，被移除的 `endpoint_id` 会立即从 `controller_endpoint_ids` 中消失，阻断其后续同账号免 PIN 接入。
+从当前账号解绑并删除指定设备（同时支持 `host` 受控主机与 `controller` 移动端主控节点）；跨账号或不存在设备严格返回 `404`。被移除的 `endpoint_id` 会立即从 `controller_endpoint_ids` 中消失，阻断其后续同账号免 PIN 接入。
+
+两种语义靠查询参数区分，客户端务必按场景传参：
+
+- 缺省（登出清理）：带自定义 ID 的设备降级为无主行保留 alias，登出后 ID 仍可解析、凭无人值守密码可连；无 alias 的设备真删。退出登录清理本机记录时用此形态。
+- `?purge=true`（用户在 UI 主动删除设备）：账号行与同 endpoint 无主行一并真删，自定义 ID 立即不可解析。UI 删除路径必须带此参数，否则只会降级保留 ID。非法布尔值返回 `400`。
 
 **响应（`200 OK`）**：
 

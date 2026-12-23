@@ -1,5 +1,5 @@
 <!-- @author kongweiguang -->
-# NNDesk Server HTTP/JSON API 对接文档（机器同步新协议，schema v7）
+# NNDesk Server HTTP/JSON API 对接文档（机器同步新协议，schema v8）
 
 本文档面向 `nndesk-desktop` / `nndesk-host` / `nndesk-mobile` 客户端开发与联调，自包含全部接口路径、认证规范、机器同步模型（身份 `(user, fingerprint)`、alias 独立指向、trusted 免密集合）、请求/响应字段语义、错误码与联调步骤，无需阅读服务端源码即可直接对接。
 
@@ -20,7 +20,7 @@
 1. `GET /api/v1/health` 探测连通性，读取 `relay_url`、`relay_quic_port`、`relay_quic_cert_pem`、`registration_mode`（及可选 `nat_discovery` v2）。
 2. 登录后周期调用 `POST /api/v1/machines/report`（如每 15s）上报本机指纹/endpoint/名称/地址；空 `direct_addrs`、空 `relay_url` 不覆盖已有非空值。
 3. 未登录时周期调用 `POST /api/v1/machines/endpoint`（仅 access-key）刷新已有行的地址，无行 no-op 不建行，保持自定义 ID 解析新鲜。
-4. `GET /api/v1/machines` 拉取名下机器与 `trusted_endpoint_ids`（trusted 未过期 30 天 ∪ 本账号机器 endpoint，去重）合成免密白名单。
+4. `GET /api/v1/machines` 拉取名下机器与 `trusted_endpoint_ids`（trusted 未过期 30 天 ∪ 本账号 `logged_in=true` 机器 endpoint，去重）合成免密白名单；`logged_in=false` 的机器（已退出账号）放「其他设备」，凭自定义 ID+密码连、不免密。
 5. 自定义 ID 用 `PUT /api/v1/machines/{fingerprint}/alias` 设置/清除；被占 409，凭服务器验证码强抢。
 6. 主控端登录后 `POST /api/v1/trust/report` 上报自身 endpoint 进免密集合；退出登录前先 `DELETE /api/v1/trust/{endpoint_id}` 再 logout。
 
@@ -211,7 +211,7 @@
 
 ### 4.4 `POST /api/v1/auth/logout`（需要 Bearer 鉴权）
 
-吊销当前请求使用的会话令牌。
+吊销当前请求使用的会话令牌。可选 body `{"fingerprint": "..."}`：带本机指纹时把该机器标记为已退出账号（`logged_in=false`，其他端移入「其他设备」、不免密，alias 与地址刷新不受影响）；无 body / 空 body / `{}` 兼容旧客户端，不标记。指纹非法或无此机器不报错，登出照常成功。重新登录后 `machines/report` 恢复 `logged_in=true`。
 
 **响应（`200 OK`）**：
 
@@ -245,15 +245,15 @@
 
 ### 4.6 `POST /api/v1/machines/report`（Bearer）
 
-按 `(user, fingerprint)` 覆盖 upsert 本机行。请求：`{fingerprint, endpoint_id, name, os, relay_url?, direct_addrs[], latency_ms?}`；空 `direct_addrs`/空 `relay_url` 不覆盖已有非空。响应 `{machine: {fingerprint, endpoint_id, name, os, alias, favorite, wol_mac, wol_broadcast, relay_url, direct_addrs, latency_ms, last_seen_at, online}}`。
+按 `(user, fingerprint)` 覆盖 upsert 本机行。请求：`{fingerprint, endpoint_id, name, os, relay_url?, direct_addrs[], latency_ms?}`；空 `direct_addrs`/空 `relay_url` 不覆盖已有非空。登录态上报同时恢复 `logged_in=true`。响应 `{machine: {fingerprint, endpoint_id, name, os, alias, favorite, wol_mac, wol_broadcast, relay_url, direct_addrs, latency_ms, logged_in, last_seen_at, online}}`。
 
 ### 4.7 `POST /api/v1/machines/endpoint`（仅 access-key，无账号）
 
-请求 `{fingerprint, endpoint_id, relay_url?, direct_addrs[]}`：只更新已有同指纹行的地址/`last_seen_at`，无行 no-op 不建行；空地址不覆盖。恒 `204`。
+请求 `{fingerprint, endpoint_id, relay_url?, direct_addrs[]}`：只更新已有同指纹行的地址/`last_seen_at`，绝不改 `logged_in`，无行 no-op 不建行；空地址不覆盖。恒 `204`。
 
 ### 4.8 `GET /api/v1/machines`（Bearer）
 
-响应 `{machines: [同上 machine], trusted_endpoint_ids: [...]}`；trusted 为 30 天未过期 trusted 行 ∪ 本账号 machines endpoint，去重。`online` = last_seen 45 秒内。
+响应 `{machines: [同上 machine], trusted_endpoint_ids: [...]}`；trusted 为 30 天未过期 trusted 行 ∪ 本账号 `logged_in=true` 机器 endpoint，去重（已退出机器不免密，trusted 表本身不动）。`online` = last_seen 45 秒内。
 
 ### 4.9 `PATCH /api/v1/machines/{fingerprint}`（Bearer）
 

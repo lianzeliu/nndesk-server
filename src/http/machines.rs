@@ -105,6 +105,9 @@ pub struct MachineView {
     pub relay_url: Option<String>,
     pub direct_addrs: Vec<String>,
     pub latency_ms: Option<u32>,
+    /// 该机器当前是否登录本账号；`false` 时客户端把它放「其他设备」
+    /// （凭自定义 ID+密码连，不免密）。
+    pub logged_in: bool,
     pub last_seen_at: String,
     pub online: bool,
 }
@@ -123,6 +126,7 @@ fn to_machine_view(record: MachineRecord, now: DateTime<Utc>) -> MachineView {
         relay_url: record.relay_url,
         direct_addrs: record.direct_addrs,
         latency_ms: if online { record.latency_ms } else { None },
+        logged_in: record.logged_in,
         last_seen_at: record.last_seen_at.to_rfc3339(),
         online,
     }
@@ -189,8 +193,8 @@ pub async fn report_machine(
 }
 
 /// `POST /api/v1/machines/endpoint`（仅 access-key，无账号）：只更新已有
-/// 同指纹行的地址/last_seen，无行 no-op 不建行。未登录机器靠自定义 ID
-/// 被连时保持地址新鲜。恒返回 204。
+/// 同指纹行的地址/last_seen，绝不改 `logged_in`，无行 no-op 不建行。
+/// 未登录/已退出机器靠自定义 ID 被连时保持地址新鲜。恒返回 204。
 pub async fn update_endpoint(
     State(state): State<AppState>,
     Json(payload): Json<EndpointUpdateRequest>,
@@ -210,8 +214,9 @@ pub async fn update_endpoint(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `GET /api/v1/machines`（Bearer）：名下全部机器 + trusted endpoint 集合
-/// （trusted 未过期 30 天 ∪ 本账号 machines endpoint，去重）。
+/// `GET /api/v1/machines`（Bearer）：名下全部机器（含 `logged_in`）+
+/// trusted endpoint 集合（trusted 未过期 30 天 ∪ 本账号 `logged_in=1`
+/// 机器 endpoint，去重；已退出机器不免密）。
 pub async fn list_machines(
     State(state): State<AppState>,
     auth: AuthenticatedSession,

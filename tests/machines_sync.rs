@@ -1,5 +1,6 @@
-//! 机器同步新协议集成测试（schema v7）：身份 `(user, fingerprint)`、
-//! alias 独立指向、免登录 endpoint 刷新、trusted 免密集合、旧表迁移删除。
+//! 机器同步新协议集成测试（schema v8）：身份 `(user, fingerprint)`、
+//! alias 独立指向、免登录 endpoint 刷新、trusted 免密集合、退出账号
+//! `logged_in` 标记、旧表迁移删除。
 //!
 //! @author kongweiguang
 
@@ -54,6 +55,22 @@ async fn register_user(
 ) -> Result<String, Box<dyn std::error::Error>> {
     let body: Value = client
         .post(format!("{base}/api/v1/auth/register"))
+        .header("X-Access-Key", ACCESS_KEY)
+        .json(&json!({ "username": username, "password": "StrongPassword!123" }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    Ok(body["token"].as_str().ok_or("缺少 token")?.to_owned())
+}
+
+async fn login_user(
+    client: &Client,
+    base: &str,
+    username: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let body: Value = client
+        .post(format!("{base}/api/v1/auth/login"))
         .header("X-Access-Key", ACCESS_KEY)
         .json(&json!({ "username": username, "password": "StrongPassword!123" }))
         .send()
@@ -569,9 +586,202 @@ async fn access_key_gates_new_routes_but_not_health() -> Result<(), Box<dyn std:
     Ok(())
 }
 
-/// v6 旧库升级 v7：devices 整表删除不搬数据，users 保留，新表可用。
+/// logout 带指纹标记退出（logged_in=false、trusted 排除、alias 仍可解析）、
+/// 免登录 endpoint 刷新不恢复、重新登录 report 恢复、无 body / 空 body /
+/// 非法指纹 logout 兼容不标记不报错。
 #[tokio::test]
-async fn v6_database_upgrades_to_v7_dropping_devices() -> Result<(), Box<dyn std::error::Error>> {
+async fn logout_fingerprint_marks_machine_and_report_restores()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, Some(ACCESS_KEY)).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+    let token = register_user(&client, &base, "owner_a").await?;
+    let ep1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let ep2 = "ffffffffffffffffffffffffffffffff";
+
+    let body = report(&client, &base, &token, "fp-a", ep1, "A机", json!([])).await?;
+    assert_eq!(body["machine"]["logged_in"], true);
+    put_alias(&client, &base, &token, "fp-a", json!({ "alias": "666" })).await?;
+    let list = list_machines(&client, &base, &token).await?;
+    assert_eq!(list["machines"][0]["logged_in"], true);
+    assert!(
+        list["trusted_endpoint_ids"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id == ep1)),
+        "登录中机器 endpoint 进 trusted"
+    );
+
+    // logout 带指纹（大小写/空白经 normalize）标记退出。
+    let resp = client
+        .post(format!("{base}/api/v1/auth/logout"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", ACCESS_KEY)
+        .json(&json!({ "fingerprint": " FP-A " }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 重新登录查看：logged_in=false、trusted 排除、alias 仍在且可解析。
+    let token = login_user(&client, &base, "owner_a").await?;
+    let list = list_machines(&client, &base, &token).await?;
+    assert_eq!(list["machines"][0]["logged_in"], false, "退出后标记 false");
+    assert_eq!(list["machines"][0]["alias"], "666", "alias 不动");
+    assert!(
+        list["trusted_endpoint_ids"]
+            .as_array()
+            .is_some_and(|ids| !ids.iter().any(|id| id == ep1)),
+        "已退出机器 endpoint 不进 trusted（不免密）"
+    );
+    let body: Value = resolve(&client, &base, "666").await?.json().await?;
+    assert_eq!(body["endpoint_id"], ep1, "退出机器仍可凭自定义 ID 解析");
+
+    // 免登录 endpoint 刷新：地址变新但 logged_in 不恢复、trusted 仍排除。
+    let resp = client
+        .post(format!("{base}/api/v1/machines/endpoint"))
+        .header("X-Access-Key", ACCESS_KEY)
+        .json(&json!({
+            "fingerprint": "fp-a",
+            "endpoint_id": ep2,
+            "direct_addrs": ["192.168.1.11:21118"]
+        }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let list = list_machines(&client, &base, &token).await?;
+    assert_eq!(list["machines"][0]["endpoint_id"], ep2);
+    assert_eq!(
+        list["machines"][0]["logged_in"], false,
+        "endpoint 刷新不恢复 logged_in"
+    );
+    assert!(
+        list["trusted_endpoint_ids"]
+            .as_array()
+            .is_some_and(|ids| !ids.iter().any(|id| id == ep2)),
+        "刷新后的 endpoint 仍不进 trusted"
+    );
+    let body: Value = resolve(&client, &base, "666").await?.json().await?;
+    assert_eq!(body["endpoint_id"], ep2, "resolve 地址保持新鲜");
+
+    // 重新登录态 report 恢复 logged_in=true 并回到 trusted。
+    let body = report(&client, &base, &token, "fp-a", ep2, "A机", json!([])).await?;
+    assert_eq!(body["machine"]["logged_in"], true, "report 恢复登录标记");
+    let list = list_machines(&client, &base, &token).await?;
+    assert_eq!(list["machines"][0]["logged_in"], true);
+    assert!(
+        list["trusted_endpoint_ids"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id == ep2)),
+        "恢复后 endpoint 回 trusted"
+    );
+
+    // 无 body logout（旧客户端）：成功且不标记。
+    let resp = client
+        .post(format!("{base}/api/v1/auth/logout"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", ACCESS_KEY)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let token = login_user(&client, &base, "owner_a").await?;
+    let list = list_machines(&client, &base, &token).await?;
+    assert_eq!(list["machines"][0]["logged_in"], true, "无 body 不标记");
+
+    // 空 body（带 JSON content-type）logout：成功且不标记。
+    let resp = client
+        .post(format!("{base}/api/v1/auth/logout"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", ACCESS_KEY)
+        .header("Content-Type", "application/json")
+        .body("")
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let token = login_user(&client, &base, "owner_a").await?;
+    let list = list_machines(&client, &base, &token).await?;
+    assert_eq!(list["machines"][0]["logged_in"], true, "空 body 不标记");
+
+    // 非法指纹 / 无此机器行 logout：不报错、不标记。
+    let mut token = token;
+    for bad in ["bad fp!", "fp-nonexistent"] {
+        let resp = client
+            .post(format!("{base}/api/v1/auth/logout"))
+            .bearer_auth(&token)
+            .header("X-Access-Key", ACCESS_KEY)
+            .json(&json!({ "fingerprint": bad }))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK, "fingerprint={bad}");
+        token = login_user(&client, &base, "owner_a").await?;
+        let list = list_machines(&client, &base, &token).await?;
+        assert_eq!(
+            list["machines"][0]["logged_in"], true,
+            "非法/未知指纹不标记：{bad}"
+        );
+    }
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// v7 老库升级 v8：machines 幂等 ALTER 加 logged_in，已有行默认 1，数据保留。
+#[tokio::test]
+async fn v7_database_upgrades_to_v8_adding_logged_in() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    {
+        let db = rusqlite::Connection::open(dir.path().join("nndesk-server.db"))?;
+        db.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+             INSERT INTO schema_migrations VALUES (7, '2026-12-23T00:00:00+00:00');
+             CREATE TABLE users (
+                id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL, created_at TEXT NOT NULL,
+                disabled INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO users VALUES ('u1', 'legacy_user', 'x', '2026-12-23T00:00:00+00:00', 0);
+             CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, user_id TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT);
+             CREATE TABLE machines (
+                user_id TEXT NOT NULL, fingerprint TEXT NOT NULL, endpoint_id TEXT NOT NULL,
+                name TEXT NOT NULL, os TEXT NOT NULL, favorite INTEGER NOT NULL DEFAULT 0,
+                wol_mac TEXT, wol_broadcast TEXT, relay_url TEXT,
+                direct_addrs_json TEXT NOT NULL DEFAULT '[]', latency_ms INTEGER,
+                last_seen_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, fingerprint));
+             INSERT INTO machines VALUES ('u1', 'fp-old', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                '旧机', 'windows', 0, NULL, NULL, NULL, '[]', NULL,
+                '2026-12-23T00:00:00+00:00', '2026-12-23T00:00:00+00:00',
+                '2026-12-23T00:00:00+00:00');
+             CREATE TABLE aliases (
+                alias_lower TEXT PRIMARY KEY, alias TEXT NOT NULL, user_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL, updated_at TEXT NOT NULL);
+             CREATE TABLE trusted (
+                user_id TEXT NOT NULL, endpoint_id TEXT NOT NULL, last_seen_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, endpoint_id));",
+        )?;
+    }
+
+    let server = start_test_server(&dir, Some(ACCESS_KEY)).await?;
+    let db = rusqlite::Connection::open(dir.path().join("nndesk-server.db"))?;
+    let version: i64 = db.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+        row.get(0)
+    })?;
+    assert_eq!(version, 8);
+    let logged_in: i64 = db.query_row(
+        "SELECT logged_in FROM machines WHERE fingerprint = 'fp-old'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(logged_in, 1, "已有行默认登录中");
+    drop(db);
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// v6 旧库升级 v8：devices 整表删除不搬数据，users 保留，新表（含 logged_in）可用。
+#[tokio::test]
+async fn v6_database_upgrades_to_v8_dropping_devices() -> Result<(), Box<dyn std::error::Error>> {
     let dir = TempDir::new()?;
     {
         let db = rusqlite::Connection::open(dir.path().join("nndesk-server.db"))?;
@@ -626,7 +836,7 @@ async fn v6_database_upgrades_to_v7_dropping_devices() -> Result<(), Box<dyn std
     let version: i64 = db.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
         row.get(0)
     })?;
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     drop(db);
 
     // 旧 alias 不迁移：resolve 404；新账号机器列表为空。

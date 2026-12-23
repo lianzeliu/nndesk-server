@@ -2,7 +2,7 @@
 //!
 //! @author kongweiguang
 
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{Json, body::Bytes, extract::State, http::StatusCode};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio::task;
@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     config::RegistrationMode,
-    domain::{Username, validate_password},
+    domain::{Username, normalize_fingerprint, validate_password},
     error::ServerError,
     http::{AppState, AuthenticatedSession, ClientIp},
     security::{constant_time_eq, hash_password, issue_bearer_token, verify_password},
@@ -236,17 +236,62 @@ pub async fn login(
     }))
 }
 
-/// `POST /api/v1/auth/logout`：吊销当前请求携带的会话 Token。
+/// `POST /api/v1/auth/logout` 可选请求载荷：带本机 `fingerprint` 时把
+/// 该机器标记为已退出账号（`logged_in=0`，其他端移入「其他设备」）。
+/// 无 body / 空 body / `{}` 兼容旧客户端（如移动端不带），不标记任何机器。
+#[derive(Debug, Default, Deserialize)]
+pub struct LogoutRequest {
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+}
+
+/// `POST /api/v1/auth/logout`：吊销当前请求携带的会话 Token；body 带
+/// `fingerprint` 时先把 `(当前用户, fingerprint)` 机器 `logged_in` 置 0。
+/// 指纹格式非法、body 非 JSON 或无此机器行都不报错，登出照常成功；
+/// 标记写库失败只记 warn 不阻断登出（重新登录 report 会恢复标记）。
 pub async fn logout(
     State(state): State<AppState>,
     ClientIp(client_ip): ClientIp,
     auth: AuthenticatedSession,
+    body: Bytes,
 ) -> Result<Json<StatusOkResponse>, ServerError> {
+    let fingerprint = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<LogoutRequest>(&body)
+            .ok()
+            .and_then(|payload| payload.fingerprint)
+    };
+    let mut machine_marked_logged_out = false;
+    if let Some(raw_fingerprint) = fingerprint.as_deref() {
+        if let Ok(fingerprint) = normalize_fingerprint(raw_fingerprint) {
+            match state
+                .store
+                .mark_machine_logged_out(auth.user.id.clone(), fingerprint)
+                .await
+            {
+                Ok(marked) => machine_marked_logged_out = marked,
+                Err(err) => {
+                    warn!(
+                        peer_ip = %client_ip,
+                        username = %auth.user.username,
+                        error = %err,
+                        "登出时标记机器退出账号失败（不阻断登出）"
+                    );
+                }
+            }
+        }
+    }
     let _ = state
         .store
         .revoke_session(auth.session.token_hash, Utc::now())
         .await?;
-    info!(peer_ip = %client_ip, username = %auth.user.username, "账号登出");
+    info!(
+        peer_ip = %client_ip,
+        username = %auth.user.username,
+        machine_marked_logged_out,
+        "账号登出"
+    );
     Ok(Json(StatusOkResponse { status: "ok" }))
 }
 

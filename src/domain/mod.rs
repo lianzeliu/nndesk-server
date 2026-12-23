@@ -306,6 +306,10 @@ pub struct MachineRecord {
     pub direct_addrs: Vec<String>,
     /// 机器自测到服务端的最近一次往返延迟（毫秒）；未上报时为 `None`。
     pub latency_ms: Option<u32>,
+    /// 该机器当前是否登录本账号：logout 带指纹置 `false`（其他端列表移入
+    /// 「其他设备」、不免密），登录态 report 恢复 `true`；免登录 endpoint
+    /// 地址刷新不动此标记。
+    pub logged_in: bool,
     pub last_seen_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

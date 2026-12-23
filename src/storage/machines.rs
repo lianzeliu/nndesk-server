@@ -1,4 +1,4 @@
-//! SQLite 机器同步持久化（schema v7 推倒重写）：
+//! SQLite 机器同步持久化（schema v7 推倒重写、v8 加 logged_in 退出标记）：
 //! - `machines` 以 `(user_id, fingerprint)` 为身份主键，`endpoint_id` 只是当前寻址；
 //! - `aliases` 以小写自定义 ID 为主键指向 `(user_id, fingerprint)`，全局唯一；
 //! - `trusted` 以 `(user_id, endpoint_id)` 记录免密主控端，30 天未活跃过期。
@@ -20,7 +20,7 @@ use crate::{
 /// 机器行统一列序（与 `row_to_machine` 下标一一对应），alias 左连接带出。
 const MACHINE_SELECT: &str = "SELECT m.user_id, m.fingerprint, m.endpoint_id, m.name, m.os, \
     a.alias, m.favorite, m.wol_mac, m.wol_broadcast, m.relay_url, m.direct_addrs_json, \
-    m.latency_ms, m.last_seen_at, m.created_at, m.updated_at \
+    m.latency_ms, m.last_seen_at, m.created_at, m.updated_at, m.logged_in \
     FROM machines m LEFT JOIN aliases a \
       ON a.user_id = m.user_id AND a.fingerprint = m.fingerprint";
 
@@ -68,7 +68,8 @@ pub struct UserMachineCounts {
 impl SqliteStore {
     /// 按 `(user_id, fingerprint)` 覆盖 upsert 机器行并返回带 alias 的完整记录。
     ///
-    /// 覆盖语义：endpoint/name/os/last_seen/latency（上报时）以本次为准；
+    /// 覆盖语义：endpoint/name/os/last_seen/latency（上报时）以本次为准，
+    /// 登录态上报同时把 `logged_in` 恢复为 1（退出账号后重新登录回「我的设备」）；
     /// `relay_url` 为空、`direct_addrs` 为空数组时不覆盖已有非空值
     /// （客户端刚启动还没探到地址时不能把好地址冲掉）；favorite/wol 不动。
     pub async fn report_machine(
@@ -83,8 +84,8 @@ impl SqliteStore {
                 "INSERT INTO machines (
                     user_id, fingerprint, endpoint_id, name, os, favorite, wol_mac,
                     wol_broadcast, relay_url, direct_addrs_json, latency_ms,
-                    last_seen_at, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, NULL, ?6, ?7, ?8, ?9, ?9, ?9)
+                    logged_in, last_seen_at, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, NULL, ?6, ?7, ?8, 1, ?9, ?9, ?9)
                  ON CONFLICT(user_id, fingerprint) DO UPDATE SET
                     endpoint_id = excluded.endpoint_id,
                     name = excluded.name,
@@ -94,6 +95,7 @@ impl SqliteStore {
                         WHEN excluded.direct_addrs_json = '[]' THEN machines.direct_addrs_json
                         ELSE excluded.direct_addrs_json END,
                     latency_ms = COALESCE(excluded.latency_ms, machines.latency_ms),
+                    logged_in = 1,
                     last_seen_at = excluded.last_seen_at,
                     updated_at = excluded.updated_at",
                 params![
@@ -116,7 +118,9 @@ impl SqliteStore {
     }
 
     /// 免登录地址刷新：只更新已有同指纹行的 endpoint/地址/last_seen，
-    /// 无行 no-op（不建行），返回是否命中。空地址不覆盖已有非空。
+    /// 绝不改 `logged_in`（已退出机器靠自定义 ID+密码连、地址保持新鲜，
+    /// 但不因此回到「我的设备」/免密）。无行 no-op（不建行），返回是否命中。
+    /// 空地址不覆盖已有非空。
     /// 同指纹多账号各有一行时全部更新（同一台物理机只会有一个当前 endpoint）。
     pub async fn update_machine_endpoint(
         &self,
@@ -150,7 +154,8 @@ impl SqliteStore {
     }
 
     /// 列出账号名下全部机器（最近活跃在前）与 trusted endpoint 集合：
-    /// trusted 表未过期（30 天）行 ∪ 本账号 machines 的 endpoint，去重。
+    /// trusted 表未过期（30 天）行 ∪ 本账号 `logged_in=1` 机器的 endpoint，
+    /// 去重。已退出机器的 endpoint 不并入（不免密）；trusted 表本身不动。
     pub async fn list_machines_for_user(
         &self,
         user_id: String,
@@ -188,7 +193,7 @@ impl SqliteStore {
                     .map_err(map_sqlite_err)?
             };
             for machine in &machines {
-                if !trusted.contains(&machine.endpoint_id) {
+                if machine.logged_in && !trusted.contains(&machine.endpoint_id) {
                     trusted.push(machine.endpoint_id.clone());
                 }
             }
@@ -394,6 +399,28 @@ impl SqliteStore {
         .await
     }
 
+    /// 把 `(user_id, fingerprint)` 机器标记为已退出账号（`logged_in=0`）：
+    /// 其他端列表里它移入「其他设备」、endpoint 不再进免密集合，alias 与
+    /// 地址刷新不受影响（仍可凭自定义 ID+密码连）。无此行返回 `false`
+    /// 不报错（logout 兼容路径）。不动 last_seen/updated_at，不伪造活跃。
+    pub async fn mark_machine_logged_out(
+        &self,
+        user_id: String,
+        fingerprint: String,
+    ) -> Result<bool, ServerError> {
+        self.with_conn(move |conn| {
+            let affected = conn
+                .execute(
+                    "UPDATE machines SET logged_in = 0
+                     WHERE user_id = ?1 AND fingerprint = ?2",
+                    params![user_id, fingerprint],
+                )
+                .map_err(map_sqlite_err)?;
+            Ok(affected > 0)
+        })
+        .await
+    }
+
     /// 上报免密主控端 endpoint（upsert 刷新 last_seen）。
     pub async fn report_trusted(
         &self,
@@ -501,6 +528,7 @@ fn row_to_machine(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<MachineRec
                 .get::<_, Option<i64>>(11)
                 .map_err(map_sqlite_err)?
                 .map(|v| v.clamp(0, i64::from(u32::MAX)) as u32),
+            logged_in: row.get::<_, i64>(15).map_err(map_sqlite_err)? != 0,
             last_seen_at: parse_rfc3339(&last_seen_raw)?,
             created_at: parse_rfc3339(&created_raw)?,
             updated_at: parse_rfc3339(&updated_raw)?,

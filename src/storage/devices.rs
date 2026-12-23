@@ -13,7 +13,8 @@ use crate::{
 
 /// 设备行统一列序（与 `row_to_device` 下标一一对应），避免各查询手抄列名漂移。
 const DEVICE_COLUMNS: &str = "user_id, endpoint_id, name, alias, os, role, favorite, wol_mac, \
-    wol_broadcast, relay_url, direct_addrs_json, last_seen_at, created_at, updated_at, latency_ms";
+    wol_broadcast, relay_url, direct_addrs_json, last_seen_at, created_at, updated_at, latency_ms, \
+    machine_fingerprint";
 
 /// 账号名下按设备角色分类的统计视图。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -37,6 +38,10 @@ pub struct RegisterDeviceInput {
     pub wol_broadcast: Option<String>,
     pub relay_url: Option<String>,
     pub direct_addrs: Vec<String>,
+    /// 主板指纹哈希（十六进制）；上报后清理同指纹已离线的旧身份记录。
+    pub machine_fingerprint: Option<String>,
+    /// 旧记录 last_seen 早于此时刻才算离线可删（在线同指纹记录保留并记日志）。
+    pub offline_before: DateTime<Utc>,
     pub now: DateTime<Utc>,
 }
 
@@ -49,6 +54,8 @@ pub struct HeartbeatDeviceInput {
     pub direct_addrs: Option<Vec<String>>,
     /// 设备上一次心跳自测的往返延迟（毫秒）；`None`（旧客户端/首次）保持库中旧值。
     pub latency_ms: Option<u32>,
+    pub machine_fingerprint: Option<String>,
+    pub offline_before: DateTime<Utc>,
     pub now: DateTime<Utc>,
 }
 
@@ -62,6 +69,8 @@ pub struct BindAliasInput {
     pub os: Option<DeviceOs>,
     /// 强制夺取：事务内先清除其他设备上的同名 alias。
     pub force: bool,
+    pub machine_fingerprint: Option<String>,
+    pub offline_before: DateTime<Utc>,
     pub now: DateTime<Utc>,
 }
 
@@ -151,8 +160,9 @@ impl SqliteStore {
             tx.execute(
                 "INSERT INTO devices (
                     user_id, endpoint_id, name, os, role, favorite, wol_mac, wol_broadcast,
-                    relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, COALESCE(?6, 0), ?7, ?8, ?9, ?10, ?11, ?11, ?11)
+                    relay_url, direct_addrs_json, last_seen_at, created_at, updated_at,
+                    machine_fingerprint
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, COALESCE(?6, 0), ?7, ?8, ?9, ?10, ?11, ?11, ?11, ?12)
                  ON CONFLICT(user_id, endpoint_id) DO UPDATE SET
                     name = excluded.name,
                     os = excluded.os,
@@ -163,7 +173,8 @@ impl SqliteStore {
                     relay_url = excluded.relay_url,
                     direct_addrs_json = excluded.direct_addrs_json,
                     last_seen_at = excluded.last_seen_at,
-                    updated_at = excluded.updated_at",
+                    updated_at = excluded.updated_at,
+                    machine_fingerprint = COALESCE(excluded.machine_fingerprint, devices.machine_fingerprint)",
                 params![
                     input.user_id,
                     input.endpoint_id,
@@ -176,9 +187,21 @@ impl SqliteStore {
                     input.relay_url,
                     addrs_json,
                     now_str,
+                    input.machine_fingerprint,
                 ],
             )
             .map_err(map_sqlite_err)?;
+            // 删配置重生成新身份后：同主板指纹、已离线的旧身份记录真删，
+            // 只剩新本机；同指纹旧记录还在线（克隆 UUID）则保留并记日志。
+            if let Some(fp) = input.machine_fingerprint.as_deref() {
+                cleanup_same_fingerprint_offline(
+                    &tx,
+                    fp,
+                    &input.endpoint_id,
+                    Some(&input.user_id),
+                    input.offline_before,
+                )?;
+            }
 
             let device = query_device_in_tx(&tx, &input.user_id, &input.endpoint_id)?
                 .ok_or_else(|| ServerError::Storage("写入设备后回读记录缺失".to_owned()))?;
@@ -252,6 +275,21 @@ impl SqliteStore {
                 ],
             )
             .map_err(map_sqlite_err)?;
+            if let Some(fp) = input.machine_fingerprint.as_deref() {
+                tx.execute(
+                    "UPDATE devices SET machine_fingerprint = ?1
+                     WHERE user_id = ?2 AND endpoint_id = ?3",
+                    params![fp, input.user_id, input.endpoint_id],
+                )
+                .map_err(map_sqlite_err)?;
+                cleanup_same_fingerprint_offline(
+                    &tx,
+                    fp,
+                    &input.endpoint_id,
+                    Some(&input.user_id),
+                    input.offline_before,
+                )?;
+            }
             let updated = query_device_in_tx(&tx, &input.user_id, &input.endpoint_id)?
                 .ok_or_else(|| ServerError::Storage("心跳更新后回读设备失败".to_owned()))?;
             tx.commit().map_err(map_sqlite_err)?;
@@ -532,6 +570,22 @@ impl SqliteStore {
                     tx.last_insert_rowid()
                 }
             };
+            if let Some(fp) = input.machine_fingerprint.as_deref() {
+                tx.execute(
+                    "UPDATE devices SET machine_fingerprint = ?1 WHERE rowid = ?2",
+                    params![fp, rowid],
+                )
+                .map_err(map_sqlite_err)?;
+                // 免登录只清理无主旧记录；账号名下旧记录须登录注册后才删，
+                // 避免仅凭指纹哈希删掉别人账号下的机器。
+                cleanup_same_fingerprint_offline(
+                    &tx,
+                    fp,
+                    &input.endpoint_id,
+                    None,
+                    input.offline_before,
+                )?;
+            }
             let record = tx
                 .query_row(
                     &format!(
@@ -742,6 +796,70 @@ impl SqliteStore {
     }
 }
 
+/// 清理同主板指纹的旧身份记录：只删已离线（last_seen 早于 `offline_before`）的，
+/// 在线同指纹记录（虚拟机克隆相同 UUID 等）保留并记日志，绝不误删正在用的机器。
+/// `user_id` 为 Some 时只删该账号名下与无主记录；为 None（免登录）只删无主记录。
+fn cleanup_same_fingerprint_offline(
+    tx: &Transaction<'_>,
+    fingerprint: &str,
+    current_endpoint_id: &str,
+    user_id: Option<&str>,
+    offline_before: DateTime<Utc>,
+) -> Result<(), ServerError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT rowid, user_id, endpoint_id, name, role, last_seen_at FROM devices
+             WHERE machine_fingerprint = ?1 AND endpoint_id != ?2",
+        )
+        .map_err(map_sqlite_err)?;
+    let rows = stmt
+        .query_map(params![fingerprint, current_endpoint_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })
+        .map_err(map_sqlite_err)?;
+    let mut candidates = Vec::new();
+    for row in rows {
+        candidates.push(row.map_err(map_sqlite_err)?);
+    }
+    drop(stmt);
+    for (rowid, owner, endpoint_id, name, role, last_seen_raw) in candidates {
+        let in_scope = match (user_id, owner.as_deref()) {
+            (Some(uid), Some(owner)) => uid == owner,
+            (_, None) => true,
+            (None, Some(_)) => false,
+        };
+        if !in_scope {
+            continue;
+        }
+        let last_seen = parse_rfc3339(&last_seen_raw)?;
+        if last_seen >= offline_before {
+            tracing::warn!(
+                endpoint_id = %endpoint_id,
+                name = %name,
+                role = %role,
+                "同主板指纹旧记录仍在线，保留不删（可能是克隆 UUID）"
+            );
+            continue;
+        }
+        tx.execute("DELETE FROM devices WHERE rowid = ?1", params![rowid])
+            .map_err(map_sqlite_err)?;
+        tracing::info!(
+            endpoint_id = %endpoint_id,
+            name = %name,
+            role = %role,
+            "已删除同主板指纹的离线旧身份记录（删配置重生成）"
+        );
+    }
+    Ok(())
+}
+
 /// 统计指定账号名下 `host` 与 `controller` 两类设备的数量（单条聚合查询避免多次往返）。
 pub(super) fn query_user_device_counts(
     conn: &Connection,
@@ -802,6 +920,7 @@ fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<DeviceRecor
     let created_raw: String = row.get(12)?;
     let updated_raw: String = row.get(13)?;
     let latency_ms: Option<i64> = row.get(14)?;
+    let machine_fingerprint: Option<String> = row.get(15)?;
 
     let parsed = (|| -> Result<DeviceRecord, ServerError> {
         let os = DeviceOs::parse(&os_raw)?;
@@ -821,6 +940,7 @@ fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<DeviceRecor
             relay_url,
             direct_addrs,
             latency_ms: latency_ms.and_then(|v| u32::try_from(v).ok()),
+            machine_fingerprint,
             last_seen_at: parse_rfc3339(&last_seen_raw)?,
             created_at: parse_rfc3339(&created_raw)?,
             updated_at: parse_rfc3339(&updated_raw)?,

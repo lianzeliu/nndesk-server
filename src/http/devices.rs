@@ -41,6 +41,9 @@ pub struct RegisterDeviceRequest {
     pub relay_url: Option<String>,
     #[serde(default)]
     pub direct_addrs: Vec<String>,
+    /// 主板 SMBIOS UUID 指纹哈希（十六进制 64 字符）；旧客户端不带。
+    #[serde(default)]
+    pub machine_fingerprint: Option<String>,
 }
 
 /// 设备在线心跳与地址刷新请求载荷。
@@ -54,6 +57,8 @@ pub struct HeartbeatRequest {
     /// 设备上一次心跳自测到服务端的往返延迟（毫秒）；旧客户端不带时为 `None`。
     #[serde(default)]
     pub latency_ms: Option<u32>,
+    #[serde(default)]
+    pub machine_fingerprint: Option<String>,
 }
 
 /// 免登录心跳可选请求体：旧客户端发的是 name/os 等字段（此前服务端不读 body），
@@ -62,6 +67,25 @@ pub struct HeartbeatRequest {
 pub struct AnonymousHeartbeatRequest {
     #[serde(default)]
     pub latency_ms: Option<u32>,
+    #[serde(default)]
+    pub machine_fingerprint: Option<String>,
+}
+
+/// 规范化主板指纹哈希：只接受 64 位十六进制（客户端上报哈希不报原始 UUID），
+/// 非法值按未上报处理，不阻断注册/心跳。
+fn normalize_machine_fingerprint(raw: Option<&str>) -> Option<String> {
+    let value = raw?.trim().to_ascii_lowercase();
+    (value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())).then_some(value)
+}
+
+/// 同指纹旧记录离线判定线：last_seen 早于此才可删（至少 90 秒或 3 倍心跳 TTL，
+/// 避免心跳抖动把还在线的同机旧身份误删；在线旧记录保留并记日志）。
+fn fingerprint_offline_before(
+    now: DateTime<Utc>,
+    heartbeat_ttl: std::time::Duration,
+) -> DateTime<Utc> {
+    let secs = (heartbeat_ttl.as_secs() * 3).max(90) as i64;
+    now - chrono::Duration::seconds(secs)
 }
 
 /// 钳制客户端上报的延迟到合理范围，防脏数据把卡片显示撑成天文数字。
@@ -111,6 +135,8 @@ pub struct DeviceView {
     pub online: bool,
     /// 设备自测到服务端的最近心跳往返延迟（毫秒）；离线或未上报时为 `null`。
     pub latency_ms: Option<u32>,
+    /// 主板指纹哈希；供客户端识别同机旧身份并清理本地残留。
+    pub machine_fingerprint: Option<String>,
 }
 
 /// `GET /api/v1/devices` 响应载荷。
@@ -147,6 +173,7 @@ fn to_device_view(
         online,
         // 离线设备的延迟是历史值，返回 null 避免卡片显示过期数字。
         latency_ms: if online { record.latency_ms } else { None },
+        machine_fingerprint: record.machine_fingerprint,
     }
 }
 
@@ -224,6 +251,10 @@ pub async fn register_device(
             wol_broadcast,
             relay_url,
             direct_addrs,
+            machine_fingerprint: normalize_machine_fingerprint(
+                payload.machine_fingerprint.as_deref(),
+            ),
+            offline_before: fingerprint_offline_before(now, state.config.heartbeat_ttl),
             now,
         })
         .await?;
@@ -258,6 +289,10 @@ pub async fn heartbeat_device(
             relay_url,
             direct_addrs,
             latency_ms: clamp_latency_ms(payload.latency_ms),
+            machine_fingerprint: normalize_machine_fingerprint(
+                payload.machine_fingerprint.as_deref(),
+            ),
+            offline_before: fingerprint_offline_before(now, state.config.heartbeat_ttl),
             now,
         })
         .await?;
@@ -501,6 +536,8 @@ pub struct BindAliasRequest {
     /// 强制夺取时手输的服务器验证码；不带则普通绑定（占用时 409）。
     #[serde(default)]
     pub force_access_key: Option<String>,
+    #[serde(default)]
+    pub machine_fingerprint: Option<String>,
 }
 
 /// `POST /api/v1/devices/{endpoint_id}/alias/bind`：免账号登录设置自定义 ID。
@@ -566,6 +603,10 @@ pub async fn bind_alias(
             name,
             os,
             force,
+            machine_fingerprint: normalize_machine_fingerprint(
+                payload.machine_fingerprint.as_deref(),
+            ),
+            offline_before: fingerprint_offline_before(now, state.config.heartbeat_ttl),
             now,
         })
         .await?;

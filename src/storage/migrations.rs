@@ -8,7 +8,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use crate::{error::ServerError, storage::map_sqlite_err};
 
 /// 当前服务端支持的最高 SQLite schema 版本号。
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = 5;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 /// 原子执行数据库表结构迁移，并拒绝高于当前服务端版本的未来 schema 防止静默损坏。
 pub(super) fn run_migrations(conn: &mut Connection) -> Result<(), ServerError> {
@@ -189,6 +189,26 @@ pub(super) fn run_migrations(conn: &mut Connection) -> Result<(), ServerError> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             params![5_i64, applied_at],
+        )
+        .map_err(map_sqlite_err)?;
+    }
+
+    if current < 6 {
+        // v5 -> v6：为 devices 补齐 machine_fingerprint 列（主板 SMBIOS UUID
+        // 的哈希，客户端只上报哈希），删配置重生成新身份后据此清理同机旧记录。
+        if !table_has_column(&tx, "devices", "machine_fingerprint")? {
+            tx.execute_batch("ALTER TABLE devices ADD COLUMN machine_fingerprint TEXT;")
+                .map_err(map_sqlite_err)?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_devices_machine_fingerprint
+                ON devices(machine_fingerprint) WHERE machine_fingerprint IS NOT NULL;",
+        )
+        .map_err(map_sqlite_err)?;
+        let applied_at = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![6_i64, applied_at],
         )
         .map_err(map_sqlite_err)?;
     }

@@ -819,7 +819,7 @@ fn cleanup_same_fingerprint_offline(
         .unwrap_or((None, None));
     let mut stmt = tx
         .prepare(
-            "SELECT rowid, user_id, endpoint_id, name, role, last_seen_at, machine_fingerprint
+            "SELECT rowid, user_id, endpoint_id, name, role, last_seen_at, machine_fingerprint, alias
              FROM devices
              WHERE endpoint_id != ?2
                AND (machine_fingerprint = ?1 OR machine_fingerprint IS NULL)",
@@ -835,6 +835,7 @@ fn cleanup_same_fingerprint_offline(
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
                 row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
             ))
         })
         .map_err(map_sqlite_err)?;
@@ -843,7 +844,7 @@ fn cleanup_same_fingerprint_offline(
         candidates.push(row.map_err(map_sqlite_err)?);
     }
     drop(stmt);
-    for (rowid, owner, endpoint_id, name, role, last_seen_raw, row_fingerprint) in candidates {
+    for (rowid, owner, endpoint_id, name, role, last_seen_raw, row_fingerprint, row_alias) in candidates {
         let in_scope = match (user_id, owner.as_deref()) {
             (Some(uid), Some(owner)) => uid == owner,
             (_, None) => true,
@@ -866,7 +867,10 @@ fn cleanup_same_fingerprint_offline(
             continue;
         }
         let last_seen = parse_rfc3339(&last_seen_raw)?;
-        if last_seen >= offline_before {
+        // 一个主板 UUID 只能有一台主机：指纹精确匹配的新身份注册即接管，
+        // 旧记录立即删除（ID 转给新主机），不等离线超时。
+        // 无指纹旧记录靠同名兜底，仍要求已离线，避免同名不同机误删。
+        if legacy_no_fingerprint && last_seen >= offline_before {
             // 同 endpoint 只警告一次，避免每心跳刷屏。
             static WARNED: std::sync::OnceLock<
                 std::sync::Mutex<std::collections::HashSet<String>>,
@@ -888,6 +892,27 @@ fn cleanup_same_fingerprint_offline(
         }
         tx.execute("DELETE FROM devices WHERE rowid = ?1", params![rowid])
             .map_err(map_sqlite_err)?;
+        // 旧主机带自定义 ID 时转给新主机（新主机尚无 ID 才转）：删配置重生成后
+        // ID 不丢，手机端按旧 ID resolve 直接拿到新 endpoint，不用手动重设。
+        if let Some(alias) = row_alias.as_deref().filter(|a| !a.is_empty()) {
+            let transferred = tx
+                .execute(
+                    "UPDATE devices SET alias = ?1
+                     WHERE rowid = (SELECT rowid FROM devices
+                                    WHERE endpoint_id = ?2
+                                      AND (alias IS NULL OR alias = '')
+                                    LIMIT 1)",
+                    params![alias, current_endpoint_id],
+                )
+                .map_err(map_sqlite_err)?;
+            if transferred > 0 {
+                tracing::info!(
+                    alias = %alias,
+                    endpoint_id = %current_endpoint_id,
+                    "旧主机自定义 ID 已转给同机新主机"
+                );
+            }
+        }
         tracing::info!(
             endpoint_id = %endpoint_id,
             name = %name,

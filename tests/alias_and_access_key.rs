@@ -862,7 +862,8 @@ async fn delete_device_with_alias_keeps_resolvable_ownerless_row()
     Ok(())
 }
 
-/// 回归：删配置重生成新主机未登录账号，免登录心跳带指纹接管旧主机，
+/// 回归：删配置重生成新主机未登录账号，免登录心跳带指纹接管旧主机
+/// （旧主机刚注册仍在线、未过离线 TTL 也立即接管），
 /// 旧自定义 ID 转给新 endpoint，手机按旧 ID 解析到新机。
 #[tokio::test]
 async fn anonymous_heartbeat_takeover_transfers_alias() -> Result<(), Box<dyn std::error::Error>> {
@@ -919,6 +920,291 @@ async fn anonymous_heartbeat_takeover_transfers_alias() -> Result<(), Box<dyn st
         .await?;
     assert_eq!(resolved["endpoint_id"], new_ep);
     assert_eq!(resolved["online"], true);
+
+    // 接管同事务删旧行：立刻拉列表旧机就不在（新机未登录暂为无主行，
+    // 登录同步收养后进账号列表，只剩新机带旧 ID）。
+    let resp = client
+        .post(format!("{base}/api/v1/devices/register"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({
+            "endpoint_id": new_ep, "name": "A006", "os": "windows", "role": "host",
+            "machine_fingerprint": fp
+        }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let list: Value = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?
+        .json()
+        .await?;
+    let devices = list["devices"].as_array().ok_or("设备列表格式错误")?;
+    assert!(
+        devices.iter().all(|d| d["endpoint_id"] != old_ep),
+        "接管后立刻拉列表旧机应消失"
+    );
+    assert!(
+        devices
+            .iter()
+            .any(|d| d["endpoint_id"] == new_ep && d["alias"] == "111"),
+        "列表应只剩新机且带旧 ID"
+    );
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// 辅助：账号注册带指纹的 host 设备。
+async fn register_host_with_fingerprint(
+    client: &Client,
+    base: &str,
+    token: &str,
+    endpoint_id: &str,
+    fingerprint: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut body = json!({
+        "endpoint_id": endpoint_id, "name": "A006", "os": "windows", "role": "host"
+    });
+    if let Some(fp) = fingerprint {
+        body["machine_fingerprint"] = json!(fp);
+    }
+    let resp = client
+        .post(format!("{base}/api/v1/devices/register"))
+        .bearer_auth(token)
+        .header("X-Access-Key", "s3cret-key")
+        .json(&body)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    Ok(())
+}
+
+/// 辅助：免登录给 endpoint 绑定自定义 ID。
+async fn bind_alias_anonymous(
+    client: &Client,
+    base: &str,
+    endpoint_id: &str,
+    alias: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let resp = client
+        .post(format!("{base}/api/v1/devices/{endpoint_id}/alias/bind"))
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "alias": alias, "name": "A006", "os": "windows" }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    Ok(())
+}
+
+/// 辅助：免登录心跳（带指纹）。
+async fn heartbeat_anonymous_with_fingerprint(
+    client: &Client,
+    base: &str,
+    endpoint_id: &str,
+    fingerprint: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let resp = client
+        .post(format!("{base}/api/v1/devices/{endpoint_id}/heartbeat"))
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({
+            "name": "A006", "os": "windows",
+            "relay_url": "http://zeliu.goip.de:21116",
+            "direct_addrs": ["192.168.1.238:12345"],
+            "machine_fingerprint": fingerprint
+        }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK, "免登录心跳接管不应报错");
+    Ok(())
+}
+
+/// 辅助：按自定义 ID 解析并断言拿到期望 endpoint。
+async fn assert_resolve_endpoint(
+    client: &Client,
+    base: &str,
+    alias: &str,
+    expected_endpoint: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let resolved: Value = client
+        .get(format!("{base}/api/v1/resolve/{alias}"))
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(resolved["endpoint_id"], expected_endpoint);
+    Ok(())
+}
+
+/// 辅助：直连测试库复制一行设备为同 endpoint 无主行（构造历史分裂状态：
+/// 账号行 + 无主重复行），可指定无主行 alias 与指纹。
+fn insert_ownerless_duplicate(
+    dir: &TempDir,
+    endpoint_id: &str,
+    alias: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let conn = rusqlite::Connection::open(dir.path().join("nndesk-server.db"))?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.execute(
+        "INSERT INTO devices (
+            user_id, endpoint_id, name, alias, os, role, favorite, wol_mac,
+            wol_broadcast, relay_url, direct_addrs_json, last_seen_at,
+            created_at, updated_at, latency_ms, machine_fingerprint
+         )
+         SELECT NULL, endpoint_id, name, ?2, os, role, 0, wol_mac,
+                wol_broadcast, relay_url, direct_addrs_json, last_seen_at,
+                created_at, updated_at, latency_ms, NULL
+         FROM devices WHERE endpoint_id = ?1 AND user_id IS NOT NULL",
+        rusqlite::params![endpoint_id, alias],
+    )?;
+    Ok(())
+}
+
+/// 回归：旧主机刚心跳在线（离线 TTL 内）就删配置重登录，新身份同指纹
+/// 登录注册应立即接管转移旧 ID、删旧记录，不等旧记录离线。
+#[tokio::test]
+async fn online_old_host_login_register_takeover_immediate()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, Some("s3cret-key")).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+    let fp = "b".repeat(64);
+    let old_ep = "c".repeat(32);
+    let new_ep = "d".repeat(32);
+    let controller_ep = "e".repeat(32);
+
+    let token = register_user(&client, &base, "owner_online", Some("s3cret-key")).await?;
+    register_host_with_fingerprint(&client, &base, &token, &old_ep, Some(&fp)).await?;
+    bind_alias_anonymous(&client, &base, &old_ep, "444").await?;
+    // 旧主机刚心跳，仍在 30 秒离线 TTL 内显示在线。
+    let resp = client
+        .post(format!("{base}/api/v1/devices/heartbeat"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({ "endpoint_id": old_ep, "machine_fingerprint": fp }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 删配置重生成新身份后重新登录注册（同账号、同指纹、同 role）。
+    register_host_with_fingerprint(&client, &base, &token, &new_ep, Some(&fp)).await?;
+
+    // 旧 ID 立即转移，resolve 拿到新 endpoint；旧记录已删。
+    assert_resolve_endpoint(&client, &base, "444", &new_ep).await?;
+    let list: Value = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .send()
+        .await?
+        .json()
+        .await?;
+    let devices = list["devices"].as_array().ok_or("设备列表格式错误")?;
+    assert!(
+        devices.iter().all(|d| d["endpoint_id"] != old_ep.as_str()),
+        "旧身份记录应立即删除，不等离线"
+    );
+    assert!(
+        devices
+            .iter()
+            .any(|d| d["endpoint_id"] == new_ep.as_str() && d["alias"] == "444"),
+        "立刻拉列表应只剩新机且带旧 ID，不等心跳周期/离线 TTL"
+    );
+
+    // 同机 controller 双身份同指纹不同 role，不能误删 host 新记录。
+    let resp = client
+        .post(format!("{base}/api/v1/devices/register"))
+        .bearer_auth(&token)
+        .header("X-Access-Key", "s3cret-key")
+        .json(&json!({
+            "endpoint_id": controller_ep, "name": "A006", "os": "windows",
+            "role": "controller", "machine_fingerprint": fp
+        }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_resolve_endpoint(&client, &base, "444", &new_ep).await?;
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// 回归：旧账号行带指纹无 alias、alias 挂同 old endpoint 无主重复行
+/// （历史分裂），新主机免登录心跳接管后旧 ID 应转到新 endpoint，
+/// 无主残留行一并删除。
+#[tokio::test]
+async fn takeover_alias_on_ownerless_duplicate_row() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, Some("s3cret-key")).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+    let fp = "c".repeat(64);
+    let old_ep = "a1".repeat(16);
+    let new_ep = "b2".repeat(16);
+
+    let token = register_user(&client, &base, "owner_split", Some("s3cret-key")).await?;
+    register_host_with_fingerprint(&client, &base, &token, &old_ep, Some(&fp)).await?;
+    bind_alias_anonymous(&client, &base, &old_ep, "222").await?;
+    // 构造分裂：alias 从账号行挪到同 endpoint 无主行（无主行无指纹）。
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("nndesk-server.db"))?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute(
+            "UPDATE devices SET alias = NULL WHERE endpoint_id = ?1",
+            rusqlite::params![old_ep],
+        )?;
+    }
+    insert_ownerless_duplicate(&dir, &old_ep, Some("222"))?;
+
+    heartbeat_anonymous_with_fingerprint(&client, &base, &new_ep, &fp).await?;
+    assert_resolve_endpoint(&client, &base, "222", &new_ep).await?;
+
+    let conn = rusqlite::Connection::open(dir.path().join("nndesk-server.db"))?;
+    let old_rows: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM devices WHERE endpoint_id = ?1",
+        rusqlite::params![old_ep],
+        |row| row.get(0),
+    )?;
+    assert_eq!(old_rows, 0, "旧 endpoint 账号行与无主重复行应全删");
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// 回归：新 endpoint 同时有账号行 + 无主行双行时接管转移 alias 只写
+/// 一行，不撞 alias 唯一索引整事务回滚。
+#[tokio::test]
+async fn takeover_new_endpoint_double_rows_no_conflict() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, Some("s3cret-key")).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+    let fp = "d".repeat(64);
+    let old_ep = "c3".repeat(16);
+    let new_ep = "d4".repeat(16);
+
+    let token = register_user(&client, &base, "owner_double", Some("s3cret-key")).await?;
+    register_host_with_fingerprint(&client, &base, &token, &old_ep, Some(&fp)).await?;
+    bind_alias_anonymous(&client, &base, &old_ep, "333").await?;
+    // 新身份先登录注册（暂未上报指纹）+ 历史无主重复行，形成双行。
+    register_host_with_fingerprint(&client, &base, &token, &new_ep, None).await?;
+    insert_ownerless_duplicate(&dir, &new_ep, None)?;
+
+    heartbeat_anonymous_with_fingerprint(&client, &base, &new_ep, &fp).await?;
+    assert_resolve_endpoint(&client, &base, "333", &new_ep).await?;
+
+    let conn = rusqlite::Connection::open(dir.path().join("nndesk-server.db"))?;
+    let alias_rows: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM devices WHERE lower(alias) = '333'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(alias_rows, 1, "alias 只应写到新 endpoint 的一行");
 
     server.shutdown().await?;
     Ok(())

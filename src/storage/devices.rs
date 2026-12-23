@@ -38,7 +38,7 @@ pub struct RegisterDeviceInput {
     pub wol_broadcast: Option<String>,
     pub relay_url: Option<String>,
     pub direct_addrs: Vec<String>,
-    /// 主板指纹哈希（十六进制）；上报后清理同指纹已离线的旧身份记录。
+    /// 主板指纹哈希（十六进制）；上报后立即接管同指纹旧身份记录（不等离线）。
     pub machine_fingerprint: Option<String>,
     pub now: DateTime<Utc>,
 }
@@ -201,10 +201,10 @@ impl SqliteStore {
                 ],
             )
             .map_err(map_sqlite_err)?;
-            // 删配置重生成新身份后：同主板指纹、已离线的旧身份记录真删，
-            // 只剩新本机；同指纹旧记录还在线（克隆 UUID）则保留并记日志。
+            // 删配置重生成新身份后：同主板指纹旧身份立即接管真删（不等离线
+            // TTL，一个 UUID 只一台主机，旧身份已不可能回来），只剩新本机。
             if let Some(fp) = input.machine_fingerprint.as_deref() {
-                cleanup_same_fingerprint_offline(
+                takeover_same_fingerprint(
                     &tx,
                     fp,
                     &input.endpoint_id,
@@ -286,13 +286,15 @@ impl SqliteStore {
             )
             .map_err(map_sqlite_err)?;
             if let Some(fp) = input.machine_fingerprint.as_deref() {
+                // 同 endpoint 无主重复行一并写指纹，否则账号行带指纹、无主行
+                // 挂 alias 的分裂状态下接管删账号行时 alias 转不过来。
                 tx.execute(
                     "UPDATE devices SET machine_fingerprint = ?1
-                     WHERE user_id = ?2 AND endpoint_id = ?3",
+                     WHERE endpoint_id = ?3 AND (user_id = ?2 OR user_id IS NULL)",
                     params![fp, input.user_id, input.endpoint_id],
                 )
                 .map_err(map_sqlite_err)?;
-                cleanup_same_fingerprint_offline(
+                takeover_same_fingerprint(
                     &tx,
                     fp,
                     &input.endpoint_id,
@@ -581,14 +583,15 @@ impl SqliteStore {
                 }
             };
             if let Some(fp) = input.machine_fingerprint.as_deref() {
+                // 同 endpoint 全部重复行（账号行 + 无主行）一并写指纹防分裂。
                 tx.execute(
-                    "UPDATE devices SET machine_fingerprint = ?1 WHERE rowid = ?2",
-                    params![fp, rowid],
+                    "UPDATE devices SET machine_fingerprint = ?1 WHERE endpoint_id = ?2",
+                    params![fp, input.endpoint_id],
                 )
                 .map_err(map_sqlite_err)?;
-                // 免登录只清理无主旧记录；账号名下旧记录须登录注册后才删，
-                // 避免仅凭指纹哈希删掉别人账号下的机器。
-                cleanup_same_fingerprint_offline(&tx, fp, &input.endpoint_id, None, true)?;
+                // 免登录凭访问密钥 + 指纹精确匹配可接管账号行旧记录，
+                // 不等旧记录离线（一个 UUID 只一台主机）。
+                takeover_same_fingerprint(&tx, fp, &input.endpoint_id, None, true)?;
             }
             let record = tx
                 .query_row(
@@ -675,7 +678,7 @@ impl SqliteStore {
                 .map_err(map_sqlite_err)?;
             }
             if let Some(fp) = input.machine_fingerprint.as_deref() {
-                cleanup_same_fingerprint_offline(&tx, fp, &input.endpoint_id, None, true)?;
+                takeover_same_fingerprint(&tx, fp, &input.endpoint_id, None, true)?;
             }
             let record = tx
                 .query_row(
@@ -833,25 +836,46 @@ impl SqliteStore {
     }
 }
 
-/// 清理同主板指纹的旧身份记录：只比对同 role（同机桌面 controller 与服务 host
-/// 在线同指纹同 role 记录（虚拟机克隆相同 UUID 等）保留，警告同 endpoint 只记一次。
-/// `user_id` 为 Some 时只删该账号名下与无主记录；为 None（免登录）只删无主记录。
-fn cleanup_same_fingerprint_offline(
+/// 同主板指纹旧身份立即接管：不等旧记录离线 TTL（一个 UUID 只一台主机，
+/// 删配置重生成后旧身份已不可能回来；克隆 UUID 两台真机同 role 在线时
+/// 后到者接管，代价已接受）。只比对同 role，避免同机桌面 controller 与
+/// 服务 host 双身份同指纹互相误删。账号归属范围：`fingerprint_takeover`
+/// 为 true（免登录心跳/绑 ID，访问密钥已鉴权）可接管账号行；为 false
+/// （登录注册/心跳）只接管同账号与无主记录。
+fn takeover_same_fingerprint(
     tx: &Transaction<'_>,
     fingerprint: &str,
     current_endpoint_id: &str,
     user_id: Option<&str>,
     fingerprint_takeover: bool,
 ) -> Result<(), ServerError> {
-    // 当前记录的 role：只清理同 role 旧记录，避免同机配对的
-    // host/controller 互相误判。
+    // 当前记录的 role：优先本账号行，其次账号行，最后无主行（同 endpoint
+    // 历史重复行时 LIMIT 1 无序可能取错 role 挡住接管）。
     let current_role: Option<String> = tx
         .query_row(
-            "SELECT role FROM devices WHERE endpoint_id = ?1 LIMIT 1",
-            params![current_endpoint_id],
+            "SELECT role FROM devices WHERE endpoint_id = ?1
+             ORDER BY CASE
+                 WHEN ?2 IS NOT NULL AND user_id = ?2 THEN 0
+                 WHEN user_id IS NOT NULL THEN 1
+                 ELSE 2
+             END ASC, last_seen_at DESC
+             LIMIT 1",
+            params![current_endpoint_id, user_id],
             |row| row.get(0),
         )
         .ok();
+    let in_scope = |owner: Option<&str>| -> bool {
+        if fingerprint_takeover {
+            true
+        } else {
+            match (user_id, owner) {
+                (Some(uid), Some(owner)) => uid == owner,
+                (_, None) => true,
+                (None, Some(_)) => false,
+            }
+        }
+    };
+    // 同指纹、不同 endpoint 的旧身份候选（在线与否一律接管）。
     let mut stmt = tx
         .prepare(
             "SELECT rowid, user_id, endpoint_id, name, role, alias
@@ -877,38 +901,87 @@ fn cleanup_same_fingerprint_offline(
         candidates.push(row.map_err(map_sqlite_err)?);
     }
     drop(stmt);
+
+    // 按旧 endpoint 分组处理：同一旧 endpoint 的账号行 + 无主重复行可能
+    // 分裂（指纹在账号行、alias 挂无主行），只删带指纹行会残留无主行、
+    // alias 转不过来。故连带同 old endpoint 全部重复行一起删，alias
+    // 从任一行取（优先带指纹的同 role 行，其次账号行，最后无主行）。
+    let mut handled_endpoints: Vec<String> = Vec::new();
     for (rowid, owner, endpoint_id, name, role, row_alias) in candidates {
-        // 指纹精确匹配 + 访问密钥已鉴权（免登录心跳/绑ID）时允许接管账号行：
-        // 一个 UUID 只一台主机，旧 ID 必须转给新主机，否则手机按旧 ID 连不上。
-        let in_scope = if fingerprint_takeover {
-            true
-        } else {
-            match (user_id, owner.as_deref()) {
-                (Some(uid), Some(owner)) => uid == owner,
-                (_, None) => true,
-                (None, Some(_)) => false,
-            }
-        };
-        if !in_scope {
+        if handled_endpoints.contains(&endpoint_id) {
+            continue;
+        }
+        if !in_scope(owner.as_deref()) {
             continue;
         }
         if current_role.as_deref() != Some(role.as_str()) {
             continue;
         }
-        tx.execute("DELETE FROM devices WHERE rowid = ?1", params![rowid])
+        handled_endpoints.push(endpoint_id.clone());
+
+        let mut stmt = tx
+            .prepare(
+                "SELECT rowid, user_id, alias FROM devices
+                 WHERE endpoint_id = ?1
+                 ORDER BY (rowid = ?2) DESC, (user_id IS NULL) ASC, rowid ASC",
+            )
             .map_err(map_sqlite_err)?;
-        // 旧主机带自定义 ID 时转给新主机（新主机尚无 ID 才转）：删配置重生成后
-        // ID 不丢，手机端按旧 ID resolve 直接拿到新 endpoint，不用手动重设。
-        if let Some(alias) = row_alias.as_deref().filter(|a| !a.is_empty()) {
-            let transferred = tx
-                .execute(
-                    "UPDATE devices SET alias = ?1
-                     WHERE endpoint_id = ?2
-                       AND (alias IS NULL OR alias = '')",
-                    params![alias, current_endpoint_id],
+        let dup_rows = stmt
+            .query_map(params![endpoint_id, rowid], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(map_sqlite_err)?;
+        let mut duplicates = Vec::new();
+        for row in dup_rows {
+            duplicates.push(row.map_err(map_sqlite_err)?);
+        }
+        drop(stmt);
+
+        // alias 只从将被删的行取：范围外（如他人账号）重复行不删，
+        // 其 alias 也不夺。候选行本身 alias 优先（排序已保证）。
+        let mut alias_to_transfer: Option<String> = row_alias
+            .as_deref()
+            .filter(|a| !a.is_empty())
+            .map(str::to_owned);
+        for (dup_rowid, dup_owner, dup_alias) in &duplicates {
+            if !in_scope(dup_owner.as_deref()) {
+                continue;
+            }
+            if alias_to_transfer.is_none()
+                && let Some(alias) = dup_alias.as_deref().filter(|a| !a.is_empty())
+            {
+                alias_to_transfer = Some(alias.to_owned());
+            }
+            tx.execute("DELETE FROM devices WHERE rowid = ?1", params![dup_rowid])
+                .map_err(map_sqlite_err)?;
+        }
+
+        // 旧自定义 ID 转给新主机（新主机尚无 ID 才转）：只写一行
+        // （优先账号行，其次无主行），新 endpoint 有双行时全写会撞
+        // alias 唯一索引整事务回滚。删配置重生成后 ID 不丢，
+        // 手机端按旧 ID resolve 直接拿到新 endpoint，不用手动重设。
+        if let Some(alias) = alias_to_transfer {
+            let target_rowid: Option<i64> = tx
+                .query_row(
+                    "SELECT rowid FROM devices
+                     WHERE endpoint_id = ?1 AND (alias IS NULL OR alias = '')
+                     ORDER BY (user_id IS NULL) ASC, last_seen_at DESC
+                     LIMIT 1",
+                    params![current_endpoint_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            if let Some(target_rowid) = target_rowid {
+                tx.execute(
+                    "UPDATE devices SET alias = ?1 WHERE rowid = ?2",
+                    params![alias, target_rowid],
                 )
                 .map_err(map_sqlite_err)?;
-            if transferred > 0 {
                 tracing::info!(
                     alias = %alias,
                     endpoint_id = %current_endpoint_id,
@@ -920,7 +993,7 @@ fn cleanup_same_fingerprint_offline(
             endpoint_id = %endpoint_id,
             name = %name,
             role = %role,
-            "已删除同主板指纹的旧身份记录（删配置重生成）"
+            "已接管删除同主板指纹的旧身份记录（删配置重生成，不等离线）"
         );
     }
     Ok(())

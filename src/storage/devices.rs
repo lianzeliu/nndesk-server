@@ -796,8 +796,9 @@ impl SqliteStore {
     }
 }
 
-/// 清理同主板指纹的旧身份记录：只删已离线（last_seen 早于 `offline_before`）的，
-/// 在线同指纹记录（虚拟机克隆相同 UUID 等）保留并记日志，绝不误删正在用的机器。
+/// 清理同主板指纹的旧身份记录：只比对同 role（同机桌面 controller 与服务 host
+/// 是当前配对、都在线，互不当旧机），只删已离线（last_seen 早于 `offline_before`）的；
+/// 在线同指纹同 role 记录（虚拟机克隆相同 UUID 等）保留，警告同 endpoint 只记一次。
 /// `user_id` 为 Some 时只删该账号名下与无主记录；为 None（免登录）只删无主记录。
 fn cleanup_same_fingerprint_offline(
     tx: &Transaction<'_>,
@@ -806,6 +807,14 @@ fn cleanup_same_fingerprint_offline(
     user_id: Option<&str>,
     offline_before: DateTime<Utc>,
 ) -> Result<(), ServerError> {
+    // 当前记录的 role：只清理同 role 旧记录，避免同机配对的 host/controller 互相误判。
+    let current_role: Option<String> = tx
+        .query_row(
+            "SELECT role FROM devices WHERE endpoint_id = ?1 LIMIT 1",
+            params![current_endpoint_id],
+            |row| row.get(0),
+        )
+        .ok();
     let mut stmt = tx
         .prepare(
             "SELECT rowid, user_id, endpoint_id, name, role, last_seen_at FROM devices
@@ -838,14 +847,28 @@ fn cleanup_same_fingerprint_offline(
         if !in_scope {
             continue;
         }
+        if current_role.as_deref() != Some(role.as_str()) {
+            continue;
+        }
         let last_seen = parse_rfc3339(&last_seen_raw)?;
         if last_seen >= offline_before {
-            tracing::warn!(
-                endpoint_id = %endpoint_id,
-                name = %name,
-                role = %role,
-                "同主板指纹旧记录仍在线，保留不删（可能是克隆 UUID）"
-            );
+            // 同 endpoint 只警告一次，避免每心跳刷屏。
+            static WARNED: std::sync::OnceLock<
+                std::sync::Mutex<std::collections::HashSet<String>>,
+            > = std::sync::OnceLock::new();
+            let warned = WARNED.get_or_init(|| std::sync::Mutex::new(Default::default()));
+            if warned
+                .lock()
+                .map(|mut set| set.insert(endpoint_id.clone()))
+                .unwrap_or(false)
+            {
+                tracing::warn!(
+                    endpoint_id = %endpoint_id,
+                    name = %name,
+                    role = %role,
+                    "同主板指纹旧记录仍在线，保留不删（可能是克隆 UUID）"
+                );
+            }
             continue;
         }
         tx.execute("DELETE FROM devices WHERE rowid = ?1", params![rowid])

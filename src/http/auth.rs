@@ -263,22 +263,22 @@ pub async fn logout(
             .and_then(|payload| payload.fingerprint)
     };
     let mut machine_marked_logged_out = false;
-    if let Some(raw_fingerprint) = fingerprint.as_deref() {
-        if let Ok(fingerprint) = normalize_fingerprint(raw_fingerprint) {
-            match state
-                .store
-                .mark_machine_logged_out(auth.user.id.clone(), fingerprint)
-                .await
-            {
-                Ok(marked) => machine_marked_logged_out = marked,
-                Err(err) => {
-                    warn!(
-                        peer_ip = %client_ip,
-                        username = %auth.user.username,
-                        error = %err,
-                        "登出时标记机器退出账号失败（不阻断登出）"
-                    );
-                }
+    if let Some(raw_fingerprint) = fingerprint.as_deref()
+        && let Ok(fingerprint) = normalize_fingerprint(raw_fingerprint)
+    {
+        match state
+            .store
+            .mark_machine_logged_out(auth.user.id.clone(), fingerprint)
+            .await
+        {
+            Ok(marked) => machine_marked_logged_out = marked,
+            Err(err) => {
+                warn!(
+                    peer_ip = %client_ip,
+                    username = %auth.user.username,
+                    error = %err,
+                    "登出时标记机器退出账号失败（不阻断登出）"
+                );
             }
         }
     }

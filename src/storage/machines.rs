@@ -72,6 +72,11 @@ impl SqliteStore {
     /// 登录态上报同时把 `logged_in` 恢复为 1（退出账号后重新登录回「我的设备」）；
     /// `relay_url` 为空、`direct_addrs` 为空数组时不覆盖已有非空值
     /// （客户端刚启动还没探到地址时不能把好地址冲掉）；favorite/wol 不动。
+    ///
+    /// 换账号登录（同指纹在别的账号下有 alias）：旧 alias 立即失效删除、
+    /// 旧账号机器行标记已退出——一台机器同时只属于一个账号、只有一个 ID，
+    /// 旧 ID 不能再解析连上。同账号重新登录不动 alias（删配置重生成
+    /// ID 自动回来）；单纯退出登录也不动 alias（靠 ID 进「其他设备」）。
     pub async fn report_machine(
         &self,
         input: ReportMachineInput,
@@ -80,7 +85,21 @@ impl SqliteStore {
             let now_str = input.now.to_rfc3339();
             let direct_json = serde_json::to_string(&input.direct_addrs)
                 .map_err(|err| ServerError::Storage(format!("序列化 direct_addrs 失败：{err}")))?;
-            conn.execute(
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
+            tx.execute(
+                "DELETE FROM aliases WHERE fingerprint = ?1 AND user_id <> ?2",
+                params![input.fingerprint, input.user_id],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.execute(
+                "UPDATE machines SET logged_in = 0
+                 WHERE fingerprint = ?1 AND user_id <> ?2",
+                params![input.fingerprint, input.user_id],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.execute(
                 "INSERT INTO machines (
                     user_id, fingerprint, endpoint_id, name, os, favorite, wol_mac,
                     wol_broadcast, relay_url, direct_addrs_json, latency_ms,
@@ -111,8 +130,10 @@ impl SqliteStore {
                 ],
             )
             .map_err(map_sqlite_err)?;
-            query_machine(conn, &input.user_id, &input.fingerprint)?
-                .ok_or_else(|| ServerError::Storage("report 后机器行不存在".to_owned()))
+            let record = query_machine(&tx, &input.user_id, &input.fingerprint)?
+                .ok_or_else(|| ServerError::Storage("report 后机器行不存在".to_owned()))?;
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(record)
         })
         .await
     }
@@ -289,6 +310,9 @@ impl SqliteStore {
     ///   （force 的验证码校验在 HTTP 层完成）；
     /// - 本机原来有别的 alias：换成新 alias，旧 alias 释放。
     ///
+    /// 一台机器同时只能有一个 ID：释放旧 alias 按指纹删（不限账号），
+    /// 防换账号后旧账号名下 alias 与新 ID 双存、旧 ID 还能连。
+    ///
     /// 机器不存在（含跨账号）404。
     pub async fn set_machine_alias(
         &self,
@@ -307,8 +331,8 @@ impl SqliteStore {
             }
             let Some(alias) = alias else {
                 tx.execute(
-                    "DELETE FROM aliases WHERE user_id = ?1 AND fingerprint = ?2",
-                    params![user_id, fingerprint],
+                    "DELETE FROM aliases WHERE fingerprint = ?1",
+                    params![fingerprint],
                 )
                 .map_err(map_sqlite_err)?;
                 let record = query_machine(&tx, &user_id, &fingerprint)?
@@ -325,10 +349,21 @@ impl SqliteStore {
                 .optional()
                 .map_err(map_sqlite_err)?;
             match owner {
-                Some((owner_user, owner_fp))
-                    if owner_user == user_id && owner_fp == fingerprint =>
-                {
-                    // 已指向本机：幂等成功。
+                Some((_, owner_fp)) if owner_fp == fingerprint => {
+                    // 已指向本机（不限账号）：幂等成功，顺带把指向归到
+                    // 当前账号并清掉本机其它 alias，保证只有一个 ID。
+                    tx.execute(
+                        "DELETE FROM aliases WHERE fingerprint = ?1",
+                        params![fingerprint],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    tx.execute(
+                        "INSERT INTO aliases
+                            (alias_lower, alias, user_id, fingerprint, updated_at)
+                         VALUES (?1, ?1, ?2, ?3, ?4)",
+                        params![alias, user_id, fingerprint, now.to_rfc3339()],
+                    )
+                    .map_err(map_sqlite_err)?;
                 }
                 Some(_) if !force => {
                     return Err(ServerError::Conflict(format!(
@@ -336,11 +371,11 @@ impl SqliteStore {
                     )));
                 }
                 _ => {
-                    // 空闲或强制夺取：先释放本机旧 alias，再写入新指向
-                    // （INSERT OR REPLACE 在 force 时覆盖原占用者）。
+                    // 空闲或强制夺取：先释放本机旧 alias（按指纹不限账号），
+                    // 再写入新指向（INSERT OR REPLACE 在 force 时覆盖原占用者）。
                     tx.execute(
-                        "DELETE FROM aliases WHERE user_id = ?1 AND fingerprint = ?2",
-                        params![user_id, fingerprint],
+                        "DELETE FROM aliases WHERE fingerprint = ?1",
+                        params![fingerprint],
                     )
                     .map_err(map_sqlite_err)?;
                     tx.execute(

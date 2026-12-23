@@ -724,6 +724,87 @@ async fn logout_fingerprint_marks_machine_and_report_restores()
     Ok(())
 }
 
+/// 换账号登录旧 ID 失效：A 设 666 → 退出（666 仍可解析）→ 同账号再登
+/// A（666 还在）→ 退出 → B 登录同指纹（666 resolve 不到、机器无 ID）→
+/// B 设 222（只有 222 能连，666 仍 404，不双 ID 并存）。
+#[tokio::test]
+async fn switching_account_invalidates_old_alias() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, Some(ACCESS_KEY)).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+    let ep = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let token_a = register_user(&client, &base, "owner_a").await?;
+    let token_b = register_user(&client, &base, "owner_b").await?;
+
+    // A 登录设 666。
+    report(&client, &base, &token_a, "fp-a", ep, "A机", json!([])).await?;
+    put_alias(&client, &base, &token_a, "fp-a", json!({ "alias": "666" })).await?;
+    assert_eq!(
+        resolve(&client, &base, "666").await?.status(),
+        StatusCode::OK
+    );
+
+    // 退出 A：alias 不删，仍可凭 666 解析（进「其他设备」靠 ID）。
+    let resp = client
+        .post(format!("{base}/api/v1/auth/logout"))
+        .bearer_auth(&token_a)
+        .header("X-Access-Key", ACCESS_KEY)
+        .json(&json!({ "fingerprint": "fp-a" }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resolve(&client, &base, "666").await?.status(),
+        StatusCode::OK,
+        "退出登录不删 alias"
+    );
+
+    // 同账号再登 A：666 还在。
+    let token_a = login_user(&client, &base, "owner_a").await?;
+    let body = report(&client, &base, &token_a, "fp-a", ep, "A机", json!([])).await?;
+    assert_eq!(body["machine"]["alias"], "666", "同账号重新登录 alias 保留");
+    assert_eq!(
+        resolve(&client, &base, "666").await?.status(),
+        StatusCode::OK
+    );
+
+    // 再退出 A，改登 B：report 同指纹后 666 立即失效、机器无 ID。
+    let resp = client
+        .post(format!("{base}/api/v1/auth/logout"))
+        .bearer_auth(&token_a)
+        .header("X-Access-Key", ACCESS_KEY)
+        .json(&json!({ "fingerprint": "fp-a" }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = report(&client, &base, &token_b, "fp-a", ep, "A机", json!([])).await?;
+    assert_eq!(body["machine"]["alias"], Value::Null, "换账号后机器没 ID");
+    assert_eq!(
+        resolve(&client, &base, "666").await?.status(),
+        StatusCode::NOT_FOUND,
+        "换账号登录后旧 ID 666 不能再连"
+    );
+    // A 列表里 alias 也已消失。
+    let token_a = login_user(&client, &base, "owner_a").await?;
+    let list_a = list_machines(&client, &base, &token_a).await?;
+    assert_eq!(list_a["machines"][0]["alias"], Value::Null);
+    assert_eq!(list_a["machines"][0]["logged_in"], false);
+
+    // B 设 222：只有 222 能连，666 仍 404（不双 ID 并存）。
+    put_alias(&client, &base, &token_b, "fp-a", json!({ "alias": "222" })).await?;
+    let body: Value = resolve(&client, &base, "222").await?.json().await?;
+    assert_eq!(body["endpoint_id"], ep);
+    assert_eq!(
+        resolve(&client, &base, "666").await?.status(),
+        StatusCode::NOT_FOUND,
+        "设新 ID 后旧 ID 仍失效"
+    );
+
+    server.shutdown().await?;
+    Ok(())
+}
+
 /// v7 老库升级 v8：machines 幂等 ALTER 加 logged_in，已有行默认 1，数据保留。
 #[tokio::test]
 async fn v7_database_upgrades_to_v8_adding_logged_in() -> Result<(), Box<dyn std::error::Error>> {

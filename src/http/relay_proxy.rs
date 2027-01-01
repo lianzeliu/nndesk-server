@@ -253,7 +253,9 @@ async fn connect_upstream_relay(addr: SocketAddr) -> Result<TcpStream, ServerErr
         .await
         .map_err(|_| ServerError::Relay(format!("连接本机内置中继 `{addr}` 超时")))?
         .map_err(|err| ServerError::Relay(format!("连接本机内置中继 `{addr}` 失败：{err}")))?;
-    let _ = stream.set_nodelay(true);
+    if let Err(error) = stream.set_nodelay(true) {
+        warn!(%error, "无法启用中继上游 TCP_NODELAY，保留系统默认设置");
+    }
     Ok(stream)
 }
 

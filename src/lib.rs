@@ -20,9 +20,14 @@ use std::{
     time::Duration,
 };
 
+use axum::serve::{ListenerExt, TapIo};
 use chrono::{DateTime, Utc};
-use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
-use tracing::{info, warn};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    task::JoinHandle,
+};
+use tracing::{debug, info, warn};
 
 use crate::{
     config::ServerConfig,
@@ -142,7 +147,7 @@ impl RunningServer {
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let http_task = tokio::spawn(async move {
             axum::serve(
-                listener,
+                gateway_listener(listener),
                 router.into_make_service_with_connect_info::<SocketAddr>(),
             )
             .with_graceful_shutdown(async move {
@@ -320,4 +325,43 @@ fn spawn_maintenance_task(
             }
         }
     })
+}
+
+/// 在分派 HTTP 路由前为主端口的所有入站连接设置低延迟发送，升级后保留同一套接字。
+fn gateway_listener(
+    listener: TcpListener,
+) -> TapIo<TcpListener, impl FnMut(&mut TcpStream) + Send> {
+    // WebSocket 升级后无法再通过 Axum 取得原始 TCP 流。在接收时设置，保留真实对端地址。
+    listener.tap_io(|stream| {
+        if let Err(error) = stream.set_nodelay(true) {
+            // 公网暴露端口易遇到扫描或快速 RST，降级为 debug 避免默认 info 级别刷屏。
+            debug!(%error, "无法启用网关 TCP_NODELAY，保留系统默认设置");
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use axum::serve::Listener;
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// 网关的入站连接在升级前就应关闭 Nagle，避免短控制帧等待前一个数据段确认。
+    #[tokio::test]
+    async fn gateway_enables_nodelay_on_each_accepted_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut gateway = super::gateway_listener(listener);
+        for _ in 0..2 {
+            let (client, (accepted, peer)) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(TcpStream::connect(addr), Listener::accept(&mut gateway))
+            })
+            .await
+            .expect("回环连接与接收超时");
+            let client = client.unwrap();
+            assert_eq!(peer, client.local_addr().unwrap());
+            assert!(accepted.nodelay().unwrap(), "网关入站仍在合并小包");
+        }
+    }
 }
